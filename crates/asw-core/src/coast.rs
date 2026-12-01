@@ -391,6 +391,8 @@ impl<'a> CoastlineIndex<'a> {
         let qa = nm_frame(Coord { x: lon1, y: lat1 }, lon1, ref_lat, coslat);
         let qb = nm_frame(Coord { x: lon2, y: lat2 }, lon1, ref_lat, coslat);
         let query = Line::new(qa, qb);
+        let (qx0, qx1) = (qa.x.min(qb.x), qa.x.max(qb.x));
+        let (qy0, qy1) = (qa.y.min(qb.y), qa.y.max(qb.y));
         let mut best = max_nm;
         for run in self.candidates(
             lon1.min(lon2) - dlon,
@@ -398,15 +400,28 @@ impl<'a> CoastlineIndex<'a> {
             lon1.max(lon2) + dlon,
             lat1.max(lat2) + dlat,
         ) {
-            for l in self.lines(run) {
-                let ca = nm_frame(l.start, lon1, ref_lat, coslat);
-                let cb = nm_frame(l.end, lon1, ref_lat, coslat);
-                if query.intersects(&Line::new(ca, cb)) {
+            let mut pts = self
+                .run_points(run)
+                .map(|(x, y)| nm_frame(Coord { x, y }, lon1, ref_lat, coslat));
+            let Some(mut ca) = pts.next() else { continue };
+            for cb in pts {
+                let a = std::mem::replace(&mut ca, cb);
+                // A coastline segment whose box is more than `best` away
+                // from the query's box can neither cross the query nor be
+                // nearer than `best`, so the result is the same without it.
+                if a.x.min(cb.x) > qx1 + best
+                    || a.x.max(cb.x) < qx0 - best
+                    || a.y.min(cb.y) > qy1 + best
+                    || a.y.max(cb.y) < qy0 - best
+                {
+                    continue;
+                }
+                if query.intersects(&Line::new(a, cb)) {
                     return 0.0;
                 }
-                let d = point_to_segment_dist(qa, ca, cb)
-                    .min(point_to_segment_dist(qb, ca, cb))
-                    .min(point_to_segment_dist(ca, qa, qb))
+                let d = point_to_segment_dist(qa, a, cb)
+                    .min(point_to_segment_dist(qb, a, cb))
+                    .min(point_to_segment_dist(a, qa, qb))
                     .min(point_to_segment_dist(cb, qa, qb));
                 best = best.min(d);
             }
@@ -661,6 +676,68 @@ mod tests {
             idx.segment_min_distance_nm(27.9, 36.5, 28.1, 36.5, 5.1),
             0.0
         );
+    }
+
+    /// The far-segment skip must not change any answer: compare with a
+    /// plain scan of every coastline segment.
+    #[test]
+    fn segment_min_distance_matches_a_scan_without_the_skip() {
+        // Small deterministic generator, so the test needs no rand crate.
+        let mut seed = 42u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let runs: Vec<Vec<(f64, f64)>> = (0..40)
+            .map(|_| {
+                let (mut x, mut y) = (rnd() * 0.5, 40.0 + rnd() * 0.5);
+                (0..30)
+                    .map(|_| {
+                        x += (rnd() - 0.5) * 0.02;
+                        y += (rnd() - 0.5) * 0.02;
+                        (x, y)
+                    })
+                    .collect()
+            })
+            .collect();
+        let sections = CoastlineSections::from_runs(&runs);
+        let idx = sections.index();
+        let mut hits = [0; 3];
+        for _ in 0..500 {
+            let (lon1, lat1) = (rnd() * 0.5, 40.0 + rnd() * 0.5);
+            let (lon2, lat2) = (lon1 + (rnd() - 0.5) * 0.1, lat1 + (rnd() - 0.5) * 0.1);
+            let max_nm = 0.2 + rnd() * 3.0;
+            let ref_lat = (lat1 + lat2) / 2.0;
+            let coslat = cos_lat_clamped(ref_lat);
+            let f = |x, y| nm_frame(Coord { x, y }, lon1, ref_lat, coslat);
+            let (qa, qb) = (f(lon1, lat1), f(lon2, lat2));
+            let mut want = max_nm;
+            for run in 0..idx.run_count() {
+                for l in idx.lines(run) {
+                    let (a, b) = (f(l.start.x, l.start.y), f(l.end.x, l.end.y));
+                    let d = if Line::new(qa, qb).intersects(&Line::new(a, b)) {
+                        0.0
+                    } else {
+                        point_to_segment_dist(qa, a, b)
+                            .min(point_to_segment_dist(qb, a, b))
+                            .min(point_to_segment_dist(a, qa, qb))
+                            .min(point_to_segment_dist(b, qa, qb))
+                    };
+                    want = want.min(d);
+                }
+            }
+            let got = idx.segment_min_distance_nm(lon1, lat1, lon2, lat2, max_nm);
+            assert_eq!(got, want, "{lon1} {lat1} {lon2} {lat2} {max_nm}");
+            hits[if got == 0.0 {
+                0
+            } else if got < max_nm {
+                1
+            } else {
+                2
+            }] += 1;
+        }
+        // The queries must cover crossing, near and far cases.
+        assert!(hits.iter().all(|&n| n > 20), "{hits:?}");
     }
 
     #[test]
