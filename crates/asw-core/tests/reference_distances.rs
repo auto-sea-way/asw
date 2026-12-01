@@ -153,10 +153,7 @@ fn slerp(lat1: f64, lon1: f64, lat2: f64, lon2: f64, f: f64) -> (f64, f64) {
 }
 
 fn exempt(lat: f64, lon: f64) -> bool {
-    PASSAGES
-        .iter()
-        .map(|p| p.corridor)
-        .any(|(x0, y0, x1, y1)| lon >= x0 && lon <= x1 && lat >= y0 && lat <= y1)
+    PASSAGES.iter().any(|p| p.corridor.contains(lat, lon))
 }
 
 /// First point of a water leg that is deep inside Natural Earth land.

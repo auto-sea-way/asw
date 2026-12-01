@@ -34,13 +34,7 @@ pub fn extract_canal_water(
 
         // Skip if passage corridor doesn't overlap build bbox
         if let Some(bb) = build_bbox {
-            let (p_min_lon, p_min_lat, p_max_lon, p_max_lat) = passage.corridor;
-            let (b_min_lon, b_min_lat, b_max_lon, b_max_lat) = bb;
-            if p_max_lon < b_min_lon
-                || p_min_lon > b_max_lon
-                || p_max_lat < b_min_lat
-                || p_min_lat > b_max_lat
-            {
+            if !passage.corridor.intersects(&bb) {
                 info!("Skipping canal '{}' — outside build bbox", passage.name);
                 continue;
             }
@@ -142,8 +136,6 @@ fn extract_single_passage(
     let geojson_str = std::fs::read_to_string(&geojson_path)?;
     let geojson: geojson::GeoJson = geojson_str.parse().context("Failed to parse GeoJSON")?;
 
-    let (min_lon, min_lat, max_lon, max_lat) = passage.corridor;
-
     let mut polygons = Vec::new();
 
     if let geojson::GeoJson::FeatureCollection(fc) = geojson {
@@ -164,7 +156,7 @@ fn extract_single_passage(
             if let Some(geom) = feature.geometry {
                 let polys = geojson_geometry_to_polygons(&geom.value);
                 for poly in polys {
-                    if polygon_intersects_bbox(&poly, (min_lon, min_lat, max_lon, max_lat)) {
+                    if polygon_intersects_bbox(&poly, passage.corridor) {
                         polygons.push(poly);
                     }
                 }

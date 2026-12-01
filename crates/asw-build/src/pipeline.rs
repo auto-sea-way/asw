@@ -37,13 +37,9 @@ pub fn run(shp_path: &Path, bbox: Option<Bbox>, output_path: &Path) -> Result<()
     info!("Coastline: {} runs", coastline_index.run_count());
 
     // Clip stored coastline coords to bbox (for GeoJSON export)
-    if let Some((min_lon, min_lat, max_lon, max_lat)) = bbox {
+    if let Some(b) = bbox {
         let before = coastline_runs.len();
-        coastline_runs.retain(|seg| {
-            seg.iter().any(|&(lon, lat)| {
-                lon >= min_lon && lon <= max_lon && lat >= min_lat && lat <= max_lat
-            })
-        });
+        coastline_runs.retain(|seg| seg.iter().any(|&(lon, lat)| b.contains(lat, lon)));
         info!(
             "Clipped coastline to bbox: {} → {} segments",
             before,

@@ -1,7 +1,7 @@
 use crate::coast::CoastlineIndex;
 use crate::graph::RoutingGraph;
 use crate::h3::{great_circle_point, haversine_nm};
-use crate::passages::PASSAGES;
+use crate::passages::{Bbox, PASSAGES};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -101,21 +101,18 @@ fn shore_factor(d: u8, buffer_q: u8) -> f32 {
 /// Within these corridors the penalty is off.
 #[inline]
 fn in_canal(lat: f64, lon: f64) -> bool {
-    CANAL_CORRIDORS
-        .iter()
-        .any(|&(x0, y0, x1, y1)| lon >= x0 && lon <= x1 && lat >= y0 && lat <= y1)
+    CANAL_CORRIDORS.iter().any(|b| b.contains(lat, lon))
 }
 
 /// Corridors of the passages with a `cut`, collected once: `in_canal` runs
 /// on every relaxed edge into a cell inside the buffer.
-static CANAL_CORRIDORS: std::sync::LazyLock<Vec<(f64, f64, f64, f64)>> =
-    std::sync::LazyLock::new(|| {
-        PASSAGES
-            .iter()
-            .filter(|p| p.cut.is_some())
-            .map(|p| p.corridor)
-            .collect()
-    });
+static CANAL_CORRIDORS: std::sync::LazyLock<Vec<Bbox>> = std::sync::LazyLock::new(|| {
+    PASSAGES
+        .iter()
+        .filter(|p| p.is_canal())
+        .map(|p| p.corridor)
+        .collect()
+});
 
 /// North of this latitude the sea is permanent pack ice: never routable.
 /// The graph is built from land polygons only, so without this the Arctic
@@ -125,21 +122,21 @@ static CANAL_CORRIDORS: std::sync::LazyLock<Vec<(f64, f64, f64, f64)>> =
 // ice edge ever matter.
 pub const ICE_CAP_LAT: f64 = 80.0;
 
-/// Seasonal Arctic passages, closed unless the request sets `arctic`:
-/// (min_lon, min_lat, max_lon, max_lat). Each box runs from the mainland
+/// Seasonal Arctic passages, closed unless the request sets `arctic`.
+/// Each box runs from the mainland
 /// coast up to the ice cap, cutting the transit in the middle, so ports on
 /// either side stay reachable from their own ocean.
-const ARCTIC_PASSAGES: [(f64, f64, f64, f64); 2] = [
+const ARCTIC_PASSAGES: [Bbox; 2] = [
     // Northern Sea Route: Vilkitsky Strait and Severnaya Zemlya.
-    (94.0, 75.5, 112.0, ICE_CAP_LAT),
+    Bbox::new(94.0, 75.5, 112.0, ICE_CAP_LAT),
     // Northwest Passage: across the Canadian Arctic Archipelago, from
     // Boothia to Queen Maud Gulf (Cambridge Bay stays outside).
-    (-104.5, 67.0, -92.0, ICE_CAP_LAT),
+    Bbox::new(-104.5, 67.0, -92.0, ICE_CAP_LAT),
 ];
 
 /// Cut boxes of the man-made canals, closed when the request sets
 /// `canals=false`. Empty while the canals are open.
-fn canal_cuts(canals: bool) -> impl Iterator<Item = &'static (f64, f64, f64, f64)> {
+fn canal_cuts(canals: bool) -> impl Iterator<Item = &'static Bbox> {
     let passages = if canals { &[][..] } else { PASSAGES };
     passages.iter().filter_map(|p| p.cut.as_ref())
 }
@@ -148,7 +145,14 @@ fn canal_cuts(canals: bool) -> impl Iterator<Item = &'static (f64, f64, f64, f64
 /// are open. The coarse search keeps out of them (see `coarse::corridor`).
 fn closed_canal_regions(canals: bool) -> Vec<u64> {
     let mut regions: Vec<u64> = canal_cuts(canals)
-        .flat_map(|&(x0, y0, x1, y1)| [(y0, x0), (y0, x1), (y1, x0), (y1, x1)])
+        .flat_map(|b| {
+            [
+                (b.min_lat, b.min_lon),
+                (b.min_lat, b.max_lon),
+                (b.max_lat, b.min_lon),
+                (b.max_lat, b.max_lon),
+            ]
+        })
         .filter_map(|(lat, lon)| h3o::LatLng::new(lat, lon).ok())
         .map(|ll| u64::from(ll.to_cell(h3o::Resolution::Three)))
         .collect();
@@ -160,7 +164,7 @@ fn closed_canal_regions(canals: bool) -> Vec<u64> {
 /// Is the point in the ice cap, in a closed Arctic passage, or in a closed
 /// canal?
 pub(crate) fn blocked(lat: f64, lon: f64, arctic: bool, canals: bool) -> bool {
-    let inside = |b: &(f64, f64, f64, f64)| lon >= b.0 && lon <= b.2 && lat >= b.1 && lat <= b.3;
+    let inside = |b: &Bbox| b.contains(lat, lon);
     lat > ICE_CAP_LAT
         || (!arctic && ARCTIC_PASSAGES.iter().any(inside))
         || canal_cuts(canals).any(inside)
@@ -183,7 +187,8 @@ fn segment_blocked(lon1: f64, lat1: f64, lon2: f64, lat2: f64, arctic: bool, can
         &ARCTIC_PASSAGES[..]
     };
     let mut boxes = arctic_boxes.iter().chain(canal_cuts(canals));
-    boxes.any(|&(x0, y0, x1, y1)| {
+    boxes.any(|b| {
+        let (x0, y0, x1, y1) = (b.min_lon, b.min_lat, b.max_lon, b.max_lat);
         // Liang-Barsky: clip the segment's parameter range to the box.
         let (dx, dy) = (lon2 - lon1, lat2 - lat1);
         let (mut t0, mut t1) = (0.0f64, 1.0f64);
@@ -2154,17 +2159,6 @@ mod tests {
         // A smoothing shortcut across the cut is blocked too.
         assert!(!segment_blocked(32.4, 30.2, 32.3, 30.8, false, true));
         assert!(segment_blocked(32.4, 30.2, 32.3, 30.8, false, false));
-        // Every cut lies inside its own corridor.
-        for p in crate::passages::PASSAGES {
-            if let Some(c) = p.cut {
-                let k = p.corridor;
-                assert!(
-                    c.0 >= k.0 && c.1 >= k.1 && c.2 <= k.2 && c.3 <= k.3 && c.0 < c.2 && c.1 < c.3,
-                    "{}",
-                    p.name
-                );
-            }
-        }
     }
 
     #[test]

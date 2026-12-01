@@ -2,6 +2,7 @@ mod bench;
 mod download;
 
 use anyhow::{Context, Result};
+use asw_core::passages::Bbox;
 use clap::{Parser, Subcommand};
 
 use std::io::Write;
@@ -264,7 +265,7 @@ fn main() -> Result<()> {
                 }
             };
 
-            asw_build::pipeline::run(&shp_path, bbox, &output)?;
+            asw_build::pipeline::run(&shp_path, bbox.map(Bbox::from), &output)?;
             info!("Build complete!");
         }
         Commands::Serve {
@@ -339,7 +340,7 @@ fn main() -> Result<()> {
             bbox,
         } => {
             let bbox = bbox.map(|b| parse_bbox(&b)).transpose()?;
-            export_geojson(&graph, &output, coastline, bbox)?;
+            export_geojson(&graph, &output, coastline, bbox.map(Bbox::from))?;
         }
         Commands::Bench {
             graph,
@@ -471,7 +472,7 @@ fn export_geojson(
     graph_path: &Path,
     output: &Path,
     include_coastline: bool,
-    bbox: Option<(f64, f64, f64, f64)>,
+    bbox: Option<Bbox>,
 ) -> Result<()> {
     info!("Loading graph from {:?}...", graph_path);
     let graph =
@@ -502,10 +503,8 @@ fn export_geojson(
         let (lat, lng) = graph.node_pos(i as u32);
 
         // Bbox filter
-        if let Some((min_lon, min_lat, max_lon, max_lat)) = bbox {
-            if lng < min_lon || lng > max_lon || lat < min_lat || lat > max_lat {
-                continue;
-            }
+        if bbox.is_some_and(|b| !b.contains(lat, lng)) {
+            continue;
         }
 
         let boundary = asw_core::h3::cell_boundary(cell);
@@ -532,11 +531,8 @@ fn export_geojson(
         for run in 0..coast.run_count() {
             let seg: Vec<(f64, f64)> = coast.run_points(run).collect();
 
-            if let Some((min_lon, min_lat, max_lon, max_lat)) = bbox {
-                let in_bbox = seg.iter().any(|&(lon, lat)| {
-                    lon >= min_lon && lon <= max_lon && lat >= min_lat && lat <= max_lat
-                });
-                if !in_bbox {
+            if let Some(b) = bbox {
+                if !seg.iter().any(|&(lon, lat)| b.contains(lat, lon)) {
                     continue;
                 }
             }
