@@ -31,14 +31,6 @@ impl Bbox {
             && self.max_lat >= other.min_lat
             && self.min_lat <= other.max_lat
     }
-
-    /// Does the box hold all of `other`?
-    pub fn covers(&self, other: &Bbox) -> bool {
-        self.min_lon <= other.min_lon
-            && self.min_lat <= other.min_lat
-            && self.max_lon >= other.max_lon
-            && self.max_lat >= other.max_lat
-    }
 }
 
 impl From<(f64, f64, f64, f64)> for Bbox {
@@ -873,7 +865,6 @@ mod tests {
             "touching corners"
         );
         assert!(!b.intersects(&Bbox::new(3.1, 0.0, 5.0, 6.0)));
-        assert!(b.covers(&b) && !b.covers(&Bbox::new(0.0, 2.0, 3.0, 4.0)));
     }
 
     #[test]
@@ -883,7 +874,11 @@ mod tests {
             assert!(k.min_lon < k.max_lon && k.min_lat < k.max_lat, "{}", p.name);
             if let Some(c) = p.cut {
                 assert!(c.min_lon < c.max_lon && c.min_lat < c.max_lat, "{}", p.name);
-                assert!(k.covers(&c), "{}", p.name);
+                assert!(
+                    k.contains(c.min_lat, c.min_lon) && k.contains(c.max_lat, c.max_lon),
+                    "{}",
+                    p.name
+                );
             }
         }
     }

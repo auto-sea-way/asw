@@ -120,8 +120,6 @@ impl std::fmt::Display for RouteError {
     }
 }
 
-impl std::error::Error for RouteError {}
-
 /// Wrap a longitude into -180..=180; values already in range stay as
 /// they are.
 fn wrap_lon(lon: f64) -> f64 {

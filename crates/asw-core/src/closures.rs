@@ -83,12 +83,6 @@ pub struct Closures {
     cut_regions: &'static [u64],
 }
 
-impl Default for Closures {
-    fn default() -> Self {
-        Closures::DEFAULT
-    }
-}
-
 impl Closures {
     /// The request defaults: Arctic passages closed, canals open.
     pub const DEFAULT: Closures = Closures {
@@ -117,7 +111,7 @@ impl Closures {
     pub(crate) fn with_closed_regions(regions: &'static [u64]) -> Self {
         Closures {
             cut_regions: regions,
-            ..Closures::default()
+            ..Closures::DEFAULT
         }
     }
 
