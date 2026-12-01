@@ -1,4 +1,4 @@
-use asw_core::routing::compute_route;
+use asw_core::routing::{route, RouteError, RouteRequest};
 use axum::{
     extract::{Query, Request, State},
     http::StatusCode,
@@ -97,16 +97,15 @@ async fn route_handler(
         )
     })?;
 
-    let shore_buffer_nm = params.shore_buffer.unwrap_or(0.0);
-    if !shore_buffer_nm.is_finite() || !(0.0..=5.0).contains(&shore_buffer_nm) {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "Invalid 'shore_buffer' parameter. Expected nautical miles from 0 to 5.0 inclusive",
-        ));
-    }
-
-    let arctic = params.arctic.unwrap_or(false);
-    let canals = params.canals.unwrap_or(true);
+    let defaults = RouteRequest::new(from_lat, from_lon, to_lat, to_lon);
+    let request = RouteRequest {
+        shore_buffer_nm: params.shore_buffer.unwrap_or(defaults.shore_buffer_nm),
+        arctic: params.arctic.unwrap_or(defaults.arctic),
+        canals: params.canals.unwrap_or(defaults.canals),
+        ..defaults
+    };
+    // Reject a bad request now, before it waits for a buffer set.
+    request.validate().map_err(route_error)?;
 
     // Bound concurrent A* computations to the buffer pool's capacity before
     // handing off to the blocking pool: without this, `spawn_blocking` can
@@ -131,20 +130,8 @@ async fn route_handler(
     // not occupy a tokio worker thread, or it starves other tasks scheduled
     // on the same worker (see finding 6 in the 2026-07-06 project review).
     let result = tokio::task::spawn_blocking(move || {
-        let knn = |lat: f64, lon: f64| -> Option<(u32, f64)> { app.graph.nearest_node(lat, lon) };
         let mut buffers = app.astar_pool.acquire();
-        let result = compute_route(
-            &app.graph,
-            from_lat,
-            from_lon,
-            to_lat,
-            to_lon,
-            &app.graph.coastline(),
-            &knn,
-            &mut buffers,
-            shore_buffer_nm,
-            &asw_core::closures::Closures::new(arctic, canals),
-        );
+        let result = route(&app.graph, &request, &mut buffers);
         app.astar_pool.release(buffers);
         result
     })
@@ -155,13 +142,9 @@ async fn route_handler(
             "Route computation failed unexpectedly",
         )
     })?
-    .ok_or_else(|| {
-        err(
-            StatusCode::NOT_FOUND,
-            "No route found between the given points",
-        )
-    })?;
+    .map_err(route_error)?;
 
+    let distance_nm = result.rounded_distance_nm();
     let land_legs = result.land_legs;
     let geometry = serde_json::json!({
         "type": "LineString",
@@ -169,13 +152,30 @@ async fn route_handler(
     });
 
     Ok(Json(RouteResponse {
-        distance_nm: (result.distance_nm * 10.0).round() / 10.0,
+        distance_nm,
         raw_hops: result.raw_hops,
         smooth_hops: result.smooth_hops,
         geometry,
-        shore_buffer_nm,
+        shore_buffer_nm: request.shore_buffer_nm,
         land_legs,
     }))
+}
+
+fn route_error(e: RouteError) -> ApiError {
+    match e {
+        RouteError::InvalidPoint(name) => err(
+            StatusCode::BAD_REQUEST,
+            &format!("Invalid '{name}' parameter. Expected: lat,lon with lat in -90..90"),
+        ),
+        RouteError::InvalidShoreBuffer => err(
+            StatusCode::BAD_REQUEST,
+            "Invalid 'shore_buffer' parameter. Expected nautical miles from 0 to 5.0 inclusive",
+        ),
+        RouteError::NoRoute => err(
+            StatusCode::NOT_FOUND,
+            "No route found between the given points",
+        ),
+    }
 }
 
 async fn health_handler() -> &'static str {
@@ -441,8 +441,8 @@ mod tests {
     }
 
     /// End-to-end happy path once the graph is loaded: exercises the full
-    /// `state.app()` clone -> `spawn_blocking` -> `nearest_node` ->
-    /// `compute_route` pipeline (with the A* buffer-pool acquire/release
+    /// `state.app()` clone -> `spawn_blocking` -> `routing::route`
+    /// pipeline (with the A* buffer-pool acquire/release
     /// around it) introduced for finding 6, verifying it still produces a
     /// correct route (not just that the code compiles / doesn't deadlock).
     #[tokio::test]
@@ -669,6 +669,32 @@ mod tests {
 
         let (status, _) = get_route("from=36.0,28.0&to=36.5,28.5&shore_buffer=-0.1").await;
         assert_eq!(status, HyperStatus::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn point_out_of_range_or_not_finite_is_400() {
+        for query in [
+            "from=95.0,28.0&to=36.5,28.5",
+            "from=36.0,28.0&to=-91.0,28.5",
+            "from=NaN,28.0&to=36.5,28.5",
+            "from=36.0,28.0&to=inf,28.5",
+        ] {
+            let (status, body) = get_route(query).await;
+            assert_eq!(status, HyperStatus::BAD_REQUEST, "{query}: {body}");
+            assert!(
+                body["error"].as_str().unwrap().contains("parameter"),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lon_past_the_antimeridian_is_wrapped() {
+        let (status, body) = get_route("from=36.0,-332.0&to=36.5,388.5").await;
+        assert_eq!(status, HyperStatus::OK, "body: {body}");
+        let coords = body["geometry"]["coordinates"].as_array().unwrap();
+        assert_eq!(coords[0], serde_json::json!([28.0, 36.0]));
+        assert_eq!(*coords.last().unwrap(), serde_json::json!([28.5, 36.5]));
     }
 
     #[tokio::test]

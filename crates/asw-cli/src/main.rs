@@ -124,16 +124,16 @@ enum Commands {
 }
 
 /// clap `value_parser` for `--shore-buffer`: must be finite and within the
-/// same 0.0..=5.0 nm range the `/route` HTTP API enforces (see
-/// asw-serve/src/api.rs), so an out-of-range value fails fast at the CLI
-/// instead of silently reaching `shore_buffer_q`.
+/// range `routing::route` accepts (`MAX_SHORE_BUFFER_NM`), so an
+/// out-of-range value fails fast at the CLI.
 fn parse_shore_buffer(s: &str) -> Result<f64, String> {
     let value: f64 = s
         .parse()
         .map_err(|_| format!("invalid nautical-mile value: {s}"))?;
-    if !value.is_finite() || !(0.0..=5.0).contains(&value) {
+    let max = asw_core::routing::MAX_SHORE_BUFFER_NM;
+    if !value.is_finite() || !(0.0..=max).contains(&value) {
         return Err(format!(
-            "shore-buffer must be a finite number between 0.0 and 5.0 nautical miles inclusive, got {value}"
+            "shore-buffer must be a finite number between 0.0 and {max:.1} nautical miles inclusive, got {value}"
         ));
     }
     Ok(value)

@@ -23,7 +23,7 @@ use asw_core::astar_pool::AstarBuffers;
 use asw_core::graph::RoutingGraph;
 use asw_core::h3::haversine_nm;
 use asw_core::passages::PASSAGES;
-use asw_core::routing::{compute_route, LEG_STEP_NM};
+use asw_core::routing::{route, RouteRequest, LEG_STEP_NM};
 use geo::{BoundingRect, Contains, MultiPolygon, Point, Polygon, Rect};
 use std::path::{Path, PathBuf};
 
@@ -188,8 +188,6 @@ fn planet_routes_match_pub151_and_stay_off_land() {
         "ASW_CHECK_LAND",
         "ne_10m_land/ne_10m_land.shp",
     ));
-    let coastline = graph.coastline();
-    let knn = |lat: f64, lon: f64| graph.nearest_node(lat, lon);
     let mut buffers = AstarBuffers::new(graph.num_nodes() as usize);
 
     let routes = PUB151
@@ -203,20 +201,13 @@ fn planet_routes_match_pub151_and_stay_off_land() {
 
     let mut failures = Vec::new();
     for (name, flat, flon, tlat, tlon, buffer, want) in routes {
-        buffers.reset();
-        let r = compute_route(
-            &graph,
-            flat,
-            flon,
-            tlat,
-            tlon,
-            &coastline,
-            &knn,
-            &mut buffers,
-            buffer,
-            &asw_core::closures::Closures::DEFAULT,
-        )
-        .unwrap_or_else(|| panic!("{name}: no route"));
+        let request = RouteRequest {
+            shore_buffer_nm: buffer,
+            ..RouteRequest::new(flat, flon, tlat, tlon)
+        };
+        let r = route(&graph, &request, &mut buffers)
+            .ok()
+            .unwrap_or_else(|| panic!("{name}: no route"));
 
         if let Some((leg, lat, lon)) = deep_land_point(&land, &r.coordinates, &r.land_legs) {
             failures.push(format!(
@@ -262,20 +253,11 @@ fn planet_routes_match_pub151_and_stay_off_land() {
     }
     // Smoothing must not turn in open water: greedy smoothing made this route
     // 912.8 nm at a 0.2 nm buffer, with a corner 200 nm from any land.
-    buffers.reset();
-    let r = compute_route(
-        &graph,
-        28.14,
-        -15.41,
-        16.89,
-        -25.0,
-        &coastline,
-        &knn,
-        &mut buffers,
-        0.2,
-        &asw_core::closures::Closures::DEFAULT,
-    )
-    .expect("Las Palmas - Mindelo: no route");
+    let request = RouteRequest {
+        shore_buffer_nm: 0.2,
+        ..RouteRequest::new(28.14, -15.41, 16.89, -25.0)
+    };
+    let r = route(&graph, &request, &mut buffers).expect("Las Palmas - Mindelo: no route");
     println!(
         "Las Palmas - Mindelo, 0.2 nm buffer {:8.1} nm",
         r.distance_nm
@@ -289,20 +271,11 @@ fn planet_routes_match_pub151_and_stay_off_land() {
     // A buffer must not send an ocean crossing along a coast: at a 1 nm
     // buffer this route ran up the African coast to Guinea-Bissau, 6884.3 nm
     // against 6789.0 nm without a buffer.
-    buffers.reset();
-    let r = compute_route(
-        &graph,
-        -33.9,
-        18.4333,
-        40.7,
-        -74.0167,
-        &coastline,
-        &knn,
-        &mut buffers,
-        1.0,
-        &asw_core::closures::Closures::DEFAULT,
-    )
-    .expect("Cape Town - New York: no route");
+    let request = RouteRequest {
+        shore_buffer_nm: 1.0,
+        ..RouteRequest::new(-33.9, 18.4333, 40.7, -74.0167)
+    };
+    let r = route(&graph, &request, &mut buffers).expect("Cape Town - New York: no route");
     println!("Cape Town - New York, 1 nm buffer {:8.1} nm", r.distance_nm);
     if r.distance_nm > 6820.0 {
         failures.push(format!(

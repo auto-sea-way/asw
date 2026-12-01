@@ -28,6 +28,138 @@ pub struct RouteResult {
     pub land_legs: Vec<usize>,
 }
 
+impl RouteResult {
+    /// `distance_nm` rounded to 0.1 nm, as the HTTP and mobile results
+    /// report it.
+    pub fn rounded_distance_nm(&self) -> f64 {
+        (self.distance_nm * 10.0).round() / 10.0
+    }
+}
+
+/// Largest shore buffer a request may ask for, in nm.
+pub const MAX_SHORE_BUFFER_NM: f64 = 5.0;
+
+/// What a caller asks for: two points (degrees) and the route options.
+/// `new` sets the defaults; override fields with struct update syntax.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RouteRequest {
+    pub from_lat: f64,
+    pub from_lon: f64,
+    pub to_lat: f64,
+    pub to_lon: f64,
+    /// Clearance from the coastline, 0 to `MAX_SHORE_BUFFER_NM`. Default 0.
+    pub shore_buffer_nm: f64,
+    /// Open the seasonal Arctic passages. Default false; the ice cap north
+    /// of 80N stays closed either way.
+    pub arctic: bool,
+    /// Allow the man-made canals. Default true; false goes around them.
+    pub canals: bool,
+}
+
+impl RouteRequest {
+    pub fn new(from_lat: f64, from_lon: f64, to_lat: f64, to_lon: f64) -> Self {
+        RouteRequest {
+            from_lat,
+            from_lon,
+            to_lat,
+            to_lon,
+            shore_buffer_nm: 0.0,
+            arctic: false,
+            canals: true,
+        }
+    }
+
+    /// Check the request without routing: both points finite with lat
+    /// within -90..=90, and the shore buffer within range. Any finite lon is
+    /// fine: `route` wraps it into -180..=180 (190 is routed as -170).
+    /// `route` runs the same check; callers can run it early, for example
+    /// before waiting for a buffer set.
+    pub fn validate(&self) -> Result<(), RouteError> {
+        let ok = |lat: f64, lon: f64| lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0;
+        if !ok(self.from_lat, self.from_lon) {
+            return Err(RouteError::InvalidPoint("from"));
+        }
+        if !ok(self.to_lat, self.to_lon) {
+            return Err(RouteError::InvalidPoint("to"));
+        }
+        if !self.shore_buffer_nm.is_finite()
+            || !(0.0..=MAX_SHORE_BUFFER_NM).contains(&self.shore_buffer_nm)
+        {
+            return Err(RouteError::InvalidShoreBuffer);
+        }
+        Ok(())
+    }
+}
+
+/// Why `route` returned no route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteError {
+    /// The named point ("from" or "to") is not finite, or its lat is
+    /// outside -90..90.
+    InvalidPoint(&'static str),
+    /// The shore buffer is not within 0 to `MAX_SHORE_BUFFER_NM`.
+    InvalidShoreBuffer,
+    /// No water route between the points (an end in a closed area, or no
+    /// path through the graph).
+    NoRoute,
+}
+
+impl std::fmt::Display for RouteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RouteError::InvalidPoint(name) => write!(
+                f,
+                "{name} must be a finite lat within -90..90 and a finite lon"
+            ),
+            RouteError::InvalidShoreBuffer => write!(
+                f,
+                "shore_buffer_nm must be between 0 and {MAX_SHORE_BUFFER_NM} nautical miles"
+            ),
+            RouteError::NoRoute => write!(f, "no route found between the given points"),
+        }
+    }
+}
+
+impl std::error::Error for RouteError {}
+
+/// Wrap a longitude into -180..=180; values already in range stay as
+/// they are.
+fn wrap_lon(lon: f64) -> f64 {
+    if (-180.0..=180.0).contains(&lon) {
+        lon
+    } else {
+        (lon + 180.0).rem_euclid(360.0) - 180.0
+    }
+}
+
+/// Route a request on the graph's own nearest-node snapping and coastline.
+/// Validates the request first, and routes between the wrapped longitudes,
+/// so the result starts and ends at lon -180..=180. `buffers` is reset before the search, so a
+/// buffer set left mid-search by an earlier panic is safe to pass in.
+/// `distance_nm` in the result is exact; see `rounded_distance_nm`.
+pub fn route(
+    graph: &RoutingGraph,
+    request: &RouteRequest,
+    buffers: &mut crate::astar_pool::AstarBuffers,
+) -> Result<RouteResult, RouteError> {
+    request.validate()?;
+    buffers.reset();
+    let knn = |lat: f64, lon: f64| graph.nearest_node(lat, lon);
+    compute_route(
+        graph,
+        request.from_lat,
+        wrap_lon(request.from_lon),
+        request.to_lat,
+        wrap_lon(request.to_lon),
+        &graph.coastline(),
+        &knn,
+        buffers,
+        request.shore_buffer_nm,
+        &Closures::new(request.arctic, request.canals),
+    )
+    .ok_or(RouteError::NoRoute)
+}
+
 /// Ensure `node` is valid for the current generation in `buffers`, computing
 /// and caching its cell centre and haversine heuristic to `(goal_lat,
 /// goal_lon)` on first touch this generation. `g_score`/`came_from`/`closed` are reset to their
@@ -789,9 +921,10 @@ pub fn is_water(graph: &RoutingGraph, lat: f64, lon: f64) -> bool {
 
 /// Compute a full route: direct-line shortcut → snap → A* → stitch true
 /// endpoints → smooth → build result. Never enters an area that `closures`
-/// closes.
+/// closes. Callers use `route`; `node_knn` and `coastline` are parameters
+/// so the tests here can swap them.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_route(
+fn compute_route(
     graph: &RoutingGraph,
     from_lat: f64,
     from_lon: f64,
@@ -1956,6 +2089,80 @@ mod tests {
 
     /// Diamond A-B-D / A-C-D where B is the shorter corner. Returns the
     /// graph and the ids of A, B, C, D.
+    #[test]
+    fn request_validation() {
+        let ok = RouteRequest::new(90.0, -180.0, -90.0, 180.0);
+        assert_eq!(ok.validate(), Ok(()));
+        let bad_from = [(95.0, 0.0), (f64::NAN, 0.0), (0.0, f64::INFINITY)];
+        for (lat, lon) in bad_from {
+            let r = RouteRequest::new(lat, lon, 0.0, 0.0);
+            assert_eq!(
+                r.validate(),
+                Err(RouteError::InvalidPoint("from")),
+                "{lat} {lon}"
+            );
+        }
+        let r = RouteRequest::new(0.0, 0.0, -91.0, 0.0);
+        assert_eq!(r.validate(), Err(RouteError::InvalidPoint("to")));
+        let wrapped = RouteRequest::new(0.0, 190.0, 0.0, -540.0);
+        assert_eq!(wrapped.validate(), Ok(()));
+        assert_eq!(wrap_lon(190.0), -170.0);
+        assert_eq!(wrap_lon(-181.0), 179.0);
+        assert_eq!(wrap_lon(-540.0), -180.0);
+        assert_eq!((wrap_lon(180.0), wrap_lon(-180.0)), (180.0, -180.0));
+        for nm in [-0.1, 5.1, f64::NAN] {
+            let r = RouteRequest {
+                shore_buffer_nm: nm,
+                ..ok
+            };
+            assert_eq!(r.validate(), Err(RouteError::InvalidShoreBuffer), "{nm}");
+        }
+        let r = RouteRequest {
+            shore_buffer_nm: MAX_SHORE_BUFFER_NM,
+            ..ok
+        };
+        assert_eq!(r.validate(), Ok(()));
+    }
+
+    #[test]
+    fn route_applies_the_arctic_option_and_resets_buffers() {
+        // B sits in Barrow Strait (inside the NWP box).
+        let corners = [(74.0, -80.0), (74.5, -97.0), (55.0, -100.0), (74.0, -125.0)];
+        let (g, _) = two_corner_graph(corners);
+        let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
+        let closed = RouteRequest::new(74.5, -97.0, 74.0, -125.0);
+        assert_eq!(
+            route(&g, &closed, &mut buffers).err(),
+            Some(RouteError::NoRoute)
+        );
+        let bad = RouteRequest::new(95.0, -97.0, 74.0, -125.0);
+        assert_eq!(
+            route(&g, &bad, &mut buffers).err(),
+            Some(RouteError::InvalidPoint("from"))
+        );
+        let open = RouteRequest {
+            arctic: true,
+            ..closed
+        };
+        let first = route(&g, &open, &mut buffers).expect("route with arctic");
+        // The same buffers again, with no reset by the caller.
+        let second = route(&g, &open, &mut buffers).expect("second route");
+        assert_eq!(first.coordinates, second.coordinates);
+        // A graph route (not the direct line) on reused buffers.
+        let via_graph = RouteRequest::new(74.0, -80.0, 74.0, -125.0);
+        let a = route(&g, &via_graph, &mut buffers).expect("graph route");
+        // The same route with the end given past the antimeridian.
+        let past = RouteRequest::new(74.0, -80.0, 74.0, 235.0);
+        let w = route(&g, &past, &mut buffers).expect("wrapped route");
+        assert_eq!(w.coordinates, a.coordinates);
+        let b = route(&g, &via_graph, &mut buffers).expect("graph route again");
+        assert_eq!(a.coordinates, b.coordinates);
+        assert_eq!(
+            a.rounded_distance_nm(),
+            (a.distance_nm * 10.0).round() / 10.0
+        );
+    }
+
     fn two_corner_graph(corners: [(f64, f64); 4]) -> (RoutingGraph, [u32; 4]) {
         let mut cells: Vec<(u64, usize)> = corners
             .iter()

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The mobile `Graph.route` rounds `distance_nm` to 0.1 nm, the same as the HTTP `/route` response. Before, it returned the full value, although the two results are meant to be the same.
+
+### Fixed
+
+- `/route` returns 400 when the lat or lon of `from` or `to` is not a finite number, or the lat is outside -90 to 90. Before, these points went on to the router: on the planet graph `from=NaN,28` returned 200 with `"distance_nm": null`, and `from=95,4.05` returned a route through 84.7°N, inside the closed ice cap. The mobile binding already rejected them.
+- A lon outside -180 to 180 is now wrapped into that range, in `/route` and in the mobile `Graph.route`. On the planet graph `to=36.5,190` returned the same route before, but it ended at lon 190; it now ends at lon -170. The mobile binding rejected such a lon before.
+
+### Internal
+
+- One entry point for routing in asw-core: `routing::route` takes a `RouteRequest` (two points and the options) and checks it, sets the defaults, snaps the points and resets the A* buffers. The HTTP server, the mobile binding, `asw bench` and the planet reference test all call it.
+- The ice cap, the Arctic passages and the canal cuts are now in one `closures` module, and passage boxes have a `Bbox` type. Routes and graphs do not change.
+
 ## [0.12.0] - 2026-11-07
 
 The planet graph file changes (rebuilt 2026-11-07, format is still v5). Download it again with the new release, or rebuild. The new planet graph has 40,569,057 nodes and 306,603,632 edges (1,467 MB). osmdata.openstreetmap.de, where the build downloads the land polygons, was down, so this graph uses land polygons made from the OSM planet of 7 November 2026 with osmcoastline and the osmdata split scripts.
