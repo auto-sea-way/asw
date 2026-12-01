@@ -143,8 +143,7 @@ async fn route_handler(
             &knn,
             &mut buffers,
             shore_buffer_nm,
-            arctic,
-            canals,
+            &asw_core::closures::Closures::new(arctic, canals),
         );
         app.astar_pool.release(buffers);
         result

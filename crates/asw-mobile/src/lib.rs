@@ -332,8 +332,7 @@ impl Graph {
                 &knn,
                 buffers,
                 shore_buffer_nm,
-                arctic,
-                canals,
+                &asw_core::closures::Closures::new(arctic, canals),
             );
             maybe_panic_after_search();
             result

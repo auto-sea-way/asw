@@ -214,8 +214,7 @@ fn planet_routes_match_pub151_and_stay_off_land() {
             &knn,
             &mut buffers,
             buffer,
-            false,
-            true,
+            &asw_core::closures::Closures::DEFAULT,
         )
         .unwrap_or_else(|| panic!("{name}: no route"));
 
@@ -274,8 +273,7 @@ fn planet_routes_match_pub151_and_stay_off_land() {
         &knn,
         &mut buffers,
         0.2,
-        false,
-        true,
+        &asw_core::closures::Closures::DEFAULT,
     )
     .expect("Las Palmas - Mindelo: no route");
     println!(
@@ -302,8 +300,7 @@ fn planet_routes_match_pub151_and_stay_off_land() {
         &knn,
         &mut buffers,
         1.0,
-        false,
-        true,
+        &asw_core::closures::Closures::DEFAULT,
     )
     .expect("Cape Town - New York: no route");
     println!("Cape Town - New York, 1 nm buffer {:8.1} nm", r.distance_nm);

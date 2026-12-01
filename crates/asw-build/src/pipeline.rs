@@ -55,14 +55,14 @@ pub fn run(shp_path: &Path, bbox: Option<Bbox>, output_path: &Path) -> Result<()
     // are dead weight. Ids are renumbered densely: build_edges and the remap
     // below index by them.
     let before = cells.len();
-    cells.retain(|&c, _| asw_core::h3::cell_center(c).0 <= asw_core::routing::ICE_CAP_LAT);
+    cells.retain(|&c, _| asw_core::h3::cell_center(c).0 <= asw_core::closures::ICE_CAP_LAT);
     for (i, id) in cells.values_mut().enumerate() {
         *id = i as u32;
     }
     info!(
         "Dropped {} cells north of {} N",
         before - cells.len(),
-        asw_core::routing::ICE_CAP_LAT
+        asw_core::closures::ICE_CAP_LAT
     );
 
     // Step 5: Build edges (auto-detects max resolution from cells)

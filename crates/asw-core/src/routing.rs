@@ -1,7 +1,7 @@
+use crate::closures::{in_canal, Closures};
 use crate::coast::CoastlineIndex;
 use crate::graph::RoutingGraph;
 use crate::h3::{great_circle_point, haversine_nm};
-use crate::passages::{Bbox, PASSAGES};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -43,15 +43,14 @@ fn touch_and_cache_h(
     node: u32,
     graph: &RoutingGraph,
     (goal_lat, goal_lon): (f64, f64),
-    arctic: bool,
-    canals: bool,
+    closures: &Closures,
     corridor: Option<&[u64]>,
 ) {
     if buffers.touch(node) {
         let (nlat, nlon) = graph.node_pos(node);
         buffers.pos[node as usize] = [nlat, nlon];
         buffers.h_score[node as usize] = haversine_nm(nlat, nlon, goal_lat, goal_lon) as f32;
-        if blocked(nlat, nlon, arctic, canals)
+        if closures.point_closed(nlat, nlon)
             || corridor.is_some_and(|c| {
                 c.binary_search(&crate::coarse::region_of(graph.node_h3(node)))
                     .is_err()
@@ -94,138 +93,17 @@ fn shore_factor(d: u8, buffer_q: u8) -> f32 {
     }
 }
 
-/// Is the point inside the corridor of a man-made canal (a passage with a
-/// `cut`)? A canal is narrower than most buffers, so every cell in it would
-/// pay the shore penalty, and A* would rather sail around: Elbe to Kiel Bay
-/// was 409 nm at a 0.1 nm buffer instead of 97 nm through the Kiel Canal.
-/// Within these corridors the penalty is off.
-#[inline]
-fn in_canal(lat: f64, lon: f64) -> bool {
-    CANAL_CORRIDORS.iter().any(|b| b.contains(lat, lon))
-}
-
-/// Corridors of the passages with a `cut`, collected once: `in_canal` runs
-/// on every relaxed edge into a cell inside the buffer.
-static CANAL_CORRIDORS: std::sync::LazyLock<Vec<Bbox>> = std::sync::LazyLock::new(|| {
-    PASSAGES
-        .iter()
-        .filter(|p| p.is_canal())
-        .map(|p| p.corridor)
-        .collect()
-});
-
-/// North of this latitude the sea is permanent pack ice: never routable.
-/// The graph is built from land polygons only, so without this the Arctic
-/// Ocean is open water and Asia-Europe routes go over the pole.
-// ponytail: a fixed latitude and two boxes stand in for real ice data. Swap
-// in a sea-ice mask (e.g. NSIDC median September extent) if routes near the
-// ice edge ever matter.
-pub const ICE_CAP_LAT: f64 = 80.0;
-
-/// Seasonal Arctic passages, closed unless the request sets `arctic`.
-/// Each box runs from the mainland
-/// coast up to the ice cap, cutting the transit in the middle, so ports on
-/// either side stay reachable from their own ocean.
-const ARCTIC_PASSAGES: [Bbox; 2] = [
-    // Northern Sea Route: Vilkitsky Strait and Severnaya Zemlya.
-    Bbox::new(94.0, 75.5, 112.0, ICE_CAP_LAT),
-    // Northwest Passage: across the Canadian Arctic Archipelago, from
-    // Boothia to Queen Maud Gulf (Cambridge Bay stays outside).
-    Bbox::new(-104.5, 67.0, -92.0, ICE_CAP_LAT),
-];
-
-/// Cut boxes of the man-made canals, closed when the request sets
-/// `canals=false`. Empty while the canals are open.
-fn canal_cuts(canals: bool) -> impl Iterator<Item = &'static Bbox> {
-    let passages = if canals { &[][..] } else { PASSAGES };
-    passages.iter().filter_map(|p| p.cut.as_ref())
-}
-
-/// Sorted res-3 regions that hold a closed canal cut. Empty while the canals
-/// are open. The coarse search keeps out of them (see `coarse::corridor`).
-fn closed_canal_regions(canals: bool) -> Vec<u64> {
-    let mut regions: Vec<u64> = canal_cuts(canals)
-        .flat_map(|b| {
-            [
-                (b.min_lat, b.min_lon),
-                (b.min_lat, b.max_lon),
-                (b.max_lat, b.min_lon),
-                (b.max_lat, b.max_lon),
-            ]
-        })
-        .filter_map(|(lat, lon)| h3o::LatLng::new(lat, lon).ok())
-        .map(|ll| u64::from(ll.to_cell(h3o::Resolution::Three)))
-        .collect();
-    regions.sort_unstable();
-    regions.dedup();
-    regions
-}
-
-/// Is the point in the ice cap, in a closed Arctic passage, or in a closed
-/// canal?
-pub(crate) fn blocked(lat: f64, lon: f64, arctic: bool, canals: bool) -> bool {
-    let inside = |b: &Bbox| b.contains(lat, lon);
-    lat > ICE_CAP_LAT
-        || (!arctic && ARCTIC_PASSAGES.iter().any(inside))
-        || canal_cuts(canals).any(inside)
-}
-
-/// Does the planar lon/lat segment (the same geometry `crosses_land` tests)
-/// enter the ice cap, a closed Arctic passage or a closed canal?
-fn segment_blocked(lon1: f64, lat1: f64, lon2: f64, lat2: f64, arctic: bool, canals: bool) -> bool {
-    if lat1.max(lat2) > ICE_CAP_LAT {
-        return true;
-    }
-    // A segment across the antimeridian is split into two pieces hugging
-    // lon ±180, far from every box.
-    if (lon1 - lon2).abs() > 180.0 {
-        return false;
-    }
-    let arctic_boxes = if arctic {
-        &[][..]
-    } else {
-        &ARCTIC_PASSAGES[..]
-    };
-    let mut boxes = arctic_boxes.iter().chain(canal_cuts(canals));
-    boxes.any(|b| {
-        let (x0, y0, x1, y1) = (b.min_lon, b.min_lat, b.max_lon, b.max_lat);
-        // Liang-Barsky: clip the segment's parameter range to the box.
-        let (dx, dy) = (lon2 - lon1, lat2 - lat1);
-        let (mut t0, mut t1) = (0.0f64, 1.0f64);
-        for (p, q) in [
-            (-dx, lon1 - x0),
-            (dx, x1 - lon1),
-            (-dy, lat1 - y0),
-            (dy, y1 - lat1),
-        ] {
-            if p == 0.0 {
-                if q < 0.0 {
-                    return false;
-                }
-            } else if p < 0.0 {
-                t0 = t0.max(q / p);
-            } else {
-                t1 = t1.min(q / p);
-            }
-        }
-        t0 <= t1
-    })
-}
-
 /// A* pathfinding with haversine heuristic. `shore` is the clearance from
-/// `shore_buffer_q`, or None for no penalty. Never enters the ice cap, nor a
-/// seasonal Arctic passage unless `arctic` is set, nor a man-made canal
-/// unless `canals` is set. With `corridor` (sorted
-/// region ids from `coarse::corridor`) it only expands nodes in those regions.
-#[allow(clippy::too_many_arguments)]
+/// `shore_buffer_q`, or None for no penalty. Never enters an area that
+/// `closures` closes. With `corridor` (sorted region ids from
+/// `coarse::corridor`) it only expands nodes in those regions.
 pub fn astar(
     graph: &RoutingGraph,
     start: u32,
     goal: u32,
     buffers: &mut crate::astar_pool::AstarBuffers,
     shore: Option<u8>,
-    arctic: bool,
-    canals: bool,
+    closures: &Closures,
     corridor: Option<&[u64]>,
 ) -> Option<(Vec<u32>, f64)> {
     // Priority queue: (f_score bits, node_id).
@@ -236,7 +114,7 @@ pub fn astar(
 
     let goal_pos = graph.node_pos(goal);
 
-    touch_and_cache_h(buffers, start, graph, goal_pos, arctic, canals, corridor);
+    touch_and_cache_h(buffers, start, graph, goal_pos, closures, corridor);
     buffers.g_score[start as usize] = 0.0;
     let h_start = buffers.h_score[start as usize];
     open.push(Reverse((h_start.to_bits(), start)));
@@ -255,7 +133,7 @@ pub fn astar(
             return Some((path, total_dist));
         }
 
-        touch_and_cache_h(buffers, current, graph, goal_pos, arctic, canals, corridor);
+        touch_and_cache_h(buffers, current, graph, goal_pos, closures, corridor);
         if buffers.closed[current as usize] {
             continue;
         }
@@ -265,7 +143,7 @@ pub fn astar(
         let [clat, clon] = buffers.pos[current as usize];
 
         for neighbor in graph.neighbor_ids(current) {
-            touch_and_cache_h(buffers, neighbor, graph, goal_pos, arctic, canals, corridor);
+            touch_and_cache_h(buffers, neighbor, graph, goal_pos, closures, corridor);
             if buffers.closed[neighbor as usize] {
                 continue;
             }
@@ -323,15 +201,14 @@ pub struct SmoothResult {
 /// only consulted when `shore_buffer_nm > 0`. Returns strictly increasing
 /// indices into `coords`, always keeping the first and last. When even the
 /// next hop is blocked (e.g. a pin on land), the blocked segment is kept and
-/// smoothing continues from that point. A shortcut into the ice cap, a
-/// closed Arctic passage or a closed canal (see `astar`) counts as blocked.
+/// smoothing continues from that point. A shortcut into an area that
+/// `closures` closes counts as blocked.
 pub fn smooth_indices(
     coords: &[[f64; 2]],
     shore_dist: &[u8],
     coastline: &CoastlineIndex<'_>,
     shore_buffer_nm: f64,
-    arctic: bool,
-    canals: bool,
+    closures: &Closures,
 ) -> SmoothResult {
     if coords.len() <= 2 {
         return SmoothResult {
@@ -366,8 +243,7 @@ pub fn smooth_indices(
             j_lon,
             j_lat,
             threshold(i, j),
-            arctic,
-            canals,
+            closures,
         )
     };
     let (mut result, mut land_segs) = greedy_pass(coords, coastline, &clear_leg);
@@ -796,13 +672,12 @@ fn leg_crosses_land(
     })
 }
 
-/// Can the great circle a -> b be sailed: it stays out of the ice cap,
-/// closed Arctic passages and closed canals, crosses no coastline, and
+/// Can the great circle a -> b be sailed: it stays out of the areas
+/// `closures` closes, crosses no coastline, and
 /// when `threshold > 0` keeps that clearance from the coastline. The
 /// small epsilon absorbs float noise when the closest approach is exactly
 /// an endpoint (its point clearance and the segment clearance are then the
 /// same geometric quantity computed via different code paths).
-#[allow(clippy::too_many_arguments)]
 fn leg_clear(
     coastline: &CoastlineIndex<'_>,
     lon1: f64,
@@ -810,17 +685,15 @@ fn leg_clear(
     lon2: f64,
     lat2: f64,
     threshold: f64,
-    arctic: bool,
-    canals: bool,
+    closures: &Closures,
 ) -> bool {
     !any_piece(lon1, lat1, lon2, lat2, |a, b, c, d| {
-        piece_blocked(coastline, a, b, c, d, threshold, arctic, canals)
+        piece_blocked(coastline, a, b, c, d, threshold, closures)
     })
 }
 
 /// Is one piece of a leg (at most `LEG_STEP_NM`) blocked: closed area,
 /// coastline crossing, or closer to the coast than `threshold`?
-#[allow(clippy::too_many_arguments)]
 fn piece_blocked(
     coastline: &CoastlineIndex<'_>,
     lon1: f64,
@@ -828,10 +701,9 @@ fn piece_blocked(
     lon2: f64,
     lat2: f64,
     threshold: f64,
-    arctic: bool,
-    canals: bool,
+    closures: &Closures,
 ) -> bool {
-    segment_blocked(lon1, lat1, lon2, lat2, arctic, canals)
+    closures.segment_closed(lon1, lat1, lon2, lat2)
         || coastline.crosses_land(lon1, lat1, lon2, lat2)
         || (threshold > 0.0
             && coastline.segment_min_distance_nm(lon1, lat1, lon2, lat2, threshold)
@@ -844,7 +716,6 @@ fn piece_blocked(
 /// requested, that the arc keeps min(buffer, both endpoints' own shore
 /// clearance) from the coastline — the same graceful-degradation rule
 /// `smooth_indices` applies, with the two pins as the whole "path".
-#[allow(clippy::too_many_arguments)]
 fn direct_line_ok(
     coastline: &CoastlineIndex<'_>,
     from_lat: f64,
@@ -852,8 +723,7 @@ fn direct_line_ok(
     to_lat: f64,
     to_lon: f64,
     shore_buffer_nm: f64,
-    arctic: bool,
-    canals: bool,
+    closures: &Closures,
 ) -> bool {
     let threshold = if shore_buffer_nm > 0.0 {
         let from_d = coastline.min_distance_nm(from_lon, from_lat, shore_buffer_nm);
@@ -863,7 +733,7 @@ fn direct_line_ok(
         0.0
     };
     leg_clear(
-        coastline, from_lon, from_lat, to_lon, to_lat, threshold, arctic, canals,
+        coastline, from_lon, from_lat, to_lon, to_lat, threshold, closures,
     )
 }
 
@@ -918,9 +788,8 @@ pub fn is_water(graph: &RoutingGraph, lat: f64, lon: f64) -> bool {
 }
 
 /// Compute a full route: direct-line shortcut → snap → A* → stitch true
-/// endpoints → smooth → build result. `arctic` opens the seasonal Arctic
-/// passages; the ice cap stays closed either way. `canals = false` closes
-/// the man-made canals (the `cut` boxes in `passages`).
+/// endpoints → smooth → build result. Never enters an area that `closures`
+/// closes.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_route(
     graph: &RoutingGraph,
@@ -932,8 +801,7 @@ pub fn compute_route(
     node_knn: &dyn Fn(f64, f64) -> Option<(u32, f64)>,
     buffers: &mut crate::astar_pool::AstarBuffers,
     shore_buffer_nm: f64,
-    arctic: bool,
-    canals: bool,
+    closures: &Closures,
 ) -> Option<RouteResult> {
     // Direct-line shortcut: if the straight line between the requested
     // points is usable, no graph search is needed. This also covers points
@@ -946,8 +814,7 @@ pub fn compute_route(
         to_lat,
         to_lon,
         shore_buffer_nm,
-        arctic,
-        canals,
+        closures,
     ) {
         return Some(finish(&[[from_lon, from_lat], [to_lon, to_lat]], &[], 2));
     }
@@ -958,7 +825,7 @@ pub fn compute_route(
     // letting A* exhaust the whole graph first.
     for n in [start, goal] {
         let (lat, lon) = graph.node_pos(n);
-        if blocked(lat, lon, arctic, canals) {
+        if closures.point_closed(lat, lon) {
             return None;
         }
     }
@@ -970,23 +837,21 @@ pub fn compute_route(
     // its coarse node can include the canal itself, and a corridor through
     // the canal would fail at the cut or return a detour that is only the
     // shortest inside the corridor.
-    let closed_regions = closed_canal_regions(canals);
-    let near_closed_canal = [start, goal].iter().any(|&n| {
-        let region = crate::coarse::region_of(graph.node_h3(n));
-        closed_regions.binary_search(&region).is_ok()
-    });
+    let near_closed_canal = [start, goal]
+        .iter()
+        .any(|&n| closures.region_closed(crate::coarse::region_of(graph.node_h3(n))));
     let corridor = (!near_closed_canal
         && haversine_nm(from_lat, from_lon, to_lat, to_lon) >= crate::coarse::CORRIDOR_MIN_NM)
-        .then(|| crate::coarse::corridor(graph, start, goal, arctic, &closed_regions))
+        .then(|| crate::coarse::corridor(graph, start, goal, closures))
         .flatten();
     let found = corridor.as_deref().and_then(|c| {
-        let r = astar(graph, start, goal, buffers, shore, arctic, canals, Some(c));
+        let r = astar(graph, start, goal, buffers, shore, closures, Some(c));
         buffers.reset();
         r
     });
     let (raw_path, _distance_nm) = match found {
         Some(r) => r,
-        None => astar(graph, start, goal, buffers, shore, arctic, canals, None)?,
+        None => astar(graph, start, goal, buffers, shore, closures, None)?,
     };
     let raw_hops = raw_path.len();
 
@@ -1020,14 +885,7 @@ pub fn compute_route(
     coords.push([to_lon, to_lat]);
     shore_dist.push(pin_q(to_lon, to_lat));
 
-    let sm = smooth_indices(
-        &coords,
-        &shore_dist,
-        coastline,
-        shore_buffer_nm,
-        arctic,
-        canals,
-    );
+    let sm = smooth_indices(&coords, &shore_dist, coastline, shore_buffer_nm, closures);
     let smoothed: Vec<[f64; 2]> = sm.kept.into_iter().map(|i| coords[i]).collect();
     Some(finish(&smoothed, &sm.land_segs, raw_hops))
 }
@@ -1035,6 +893,8 @@ pub fn compute_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DEFAULT: &Closures = &Closures::DEFAULT;
     use crate::graph::GraphBuilder;
 
     /// Sum of centre-to-centre haversine along a node path.
@@ -1092,7 +952,7 @@ mod tests {
     fn astar_shortest_path() {
         let (g, node_a, node_d) = diamond_graph();
         let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
-        let result = astar(&g, node_a, node_d, &mut buffers, None, false, true, None);
+        let result = astar(&g, node_a, node_d, &mut buffers, None, DEFAULT, None);
         assert!(result.is_some());
         let (path, cost) = result.unwrap();
         assert!((cost - path_len(&g, &path)).abs() < 1e-3, "cost was {cost}");
@@ -1105,7 +965,7 @@ mod tests {
     fn astar_same_node() {
         let (g, node_a, _) = diamond_graph();
         let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
-        let result = astar(&g, node_a, node_a, &mut buffers, None, false, true, None);
+        let result = astar(&g, node_a, node_a, &mut buffers, None, DEFAULT, None);
         assert!(result.is_some());
         let (path, cost) = result.unwrap();
         assert_eq!(path, vec![node_a]);
@@ -1124,7 +984,7 @@ mod tests {
         let mut reused = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
 
         // First search touches (and closes) every node in the tiny diamond graph.
-        let first = astar(&g, node_a, node_d, &mut reused, None, false, true, None)
+        let first = astar(&g, node_a, node_d, &mut reused, None, DEFAULT, None)
             .expect("first search finds a path");
 
         // Simulate AstarPool::release() + acquire(): O(1) generation bump, no
@@ -1132,12 +992,12 @@ mod tests {
         reused.reset();
 
         // Second search on the same (now stale-but-reset) buffers.
-        let second = astar(&g, node_a, node_d, &mut reused, None, false, true, None)
+        let second = astar(&g, node_a, node_d, &mut reused, None, DEFAULT, None)
             .expect("second search finds a path");
 
         // Baseline: identical query on completely fresh buffers.
         let mut fresh = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
-        let baseline = astar(&g, node_a, node_d, &mut fresh, None, false, true, None)
+        let baseline = astar(&g, node_a, node_d, &mut fresh, None, DEFAULT, None)
             .expect("baseline search finds a path");
 
         assert_eq!(
@@ -1166,17 +1026,16 @@ mod tests {
         let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
 
         // First: forward search closes/stamps every node on the A->D path.
-        let _ =
-            astar(&g, node_a, node_d, &mut buffers, None, false, true, None).expect("path exists");
+        let _ = astar(&g, node_a, node_d, &mut buffers, None, DEFAULT, None).expect("path exists");
 
         buffers.reset();
 
         // Second: reverse search (D -> A) on the same, now-stale buffers.
         let reused_result =
-            astar(&g, node_d, node_a, &mut buffers, None, false, true, None).expect("path exists");
+            astar(&g, node_d, node_a, &mut buffers, None, DEFAULT, None).expect("path exists");
         let mut fresh = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
         let fresh_result =
-            astar(&g, node_d, node_a, &mut fresh, None, false, true, None).expect("path exists");
+            astar(&g, node_d, node_a, &mut fresh, None, DEFAULT, None).expect("path exists");
 
         assert_eq!(reused_result.0, fresh_result.0);
         assert!((reused_result.1 - fresh_result.1).abs() < 1e-6);
@@ -1198,7 +1057,7 @@ mod tests {
         }
         let g = b.build();
         let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
-        let result = astar(&g, 0, 1, &mut buffers, None, false, true, None);
+        let result = astar(&g, 0, 1, &mut buffers, None, DEFAULT, None);
         assert!(result.is_none());
     }
 
@@ -1262,14 +1121,14 @@ mod tests {
         let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
 
         // Without penalty: short near-shore corridor via A.
-        let (path, cost) = astar(&g, s, goal, &mut buffers, None, false, true, None).unwrap();
+        let (path, cost) = astar(&g, s, goal, &mut buffers, None, DEFAULT, None).unwrap();
         assert_eq!(path, vec![s, a, goal]);
         assert!((cost - path_len(&g, &path)).abs() < 1e-3);
 
         // With a 0.1 nm buffer: edge S->A costs 16x -> offshore wins.
         buffers.reset();
         let shore = shore_buffer_q(0.1);
-        let (path, cost) = astar(&g, s, goal, &mut buffers, shore, false, true, None).unwrap();
+        let (path, cost) = astar(&g, s, goal, &mut buffers, shore, DEFAULT, None).unwrap();
         assert_eq!(path, vec![s, b_node, goal]);
         assert!(cost > path_len(&g, &path) - 1e-3);
     }
@@ -1287,7 +1146,7 @@ mod tests {
         assert!(in_canal(54.1, 9.6) && !in_canal(54.8, 9.6));
         let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
         let shore = shore_buffer_q(0.1);
-        let (path, cost) = astar(&g, s, goal, &mut buffers, shore, false, true, None).unwrap();
+        let (path, cost) = astar(&g, s, goal, &mut buffers, shore, DEFAULT, None).unwrap();
         assert_eq!(path, vec![s, a, goal]);
         assert!((cost - path_len(&g, &path)).abs() < 1e-3);
         assert!(path_len(&g, &[s, b_node, goal]) > cost);
@@ -1298,15 +1157,14 @@ mod tests {
         let (g, node_a, node_d) = diamond_graph(); // all nodes shore_dist=255
         let mut b1 = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
         let mut b2 = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
-        let plain = astar(&g, node_a, node_d, &mut b1, None, false, true, None).unwrap();
+        let plain = astar(&g, node_a, node_d, &mut b1, None, DEFAULT, None).unwrap();
         let with = astar(
             &g,
             node_a,
             node_d,
             &mut b2,
             shore_buffer_q(0.2),
-            false,
-            true,
+            DEFAULT,
             None,
         )
         .unwrap();
@@ -1359,7 +1217,7 @@ mod tests {
         let sections = crate::coast::CoastlineSections::from_runs(&[]);
         let coastline = sections.index();
         let coords = [[0.0, 0.0], [0.3, 0.1], [0.6, -0.1], [1.0, 0.0]];
-        let out = smooth_indices(&coords, &[255; 4], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 4], &coastline, 0.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 3]);
         assert!(out.land_segs.is_empty());
     }
@@ -1371,7 +1229,7 @@ mod tests {
         let sections = wall(0.5, -1.0, 1.0);
         let coastline = sections.index();
         let coords = [[0.0, 0.0], [0.2, 0.5], [0.5, 1.5], [0.8, 0.5], [1.0, 0.0]];
-        let out = smooth_indices(&coords, &[255; 5], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 5], &coastline, 0.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 2, 4]);
         assert!(out.land_segs.is_empty());
     }
@@ -1381,7 +1239,7 @@ mod tests {
         let sections = wall(0.5, -1.0, 1.0);
         let coastline = sections.index();
         let coords = [[0.0, 0.0], [1.0, 0.0]];
-        let out = smooth_indices(&coords, &[255; 2], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 2], &coastline, 0.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 1]);
         assert!(out.land_segs.is_empty());
     }
@@ -1394,7 +1252,7 @@ mod tests {
         let sections = island_around_origin();
         let coastline = sections.index();
         let coords = [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]];
-        let out = smooth_indices(&coords, &[255; 3], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 3], &coastline, 0.0, DEFAULT);
         assert_eq!(*out.kept.first().unwrap(), 0);
         assert_eq!(*out.kept.last().unwrap(), 2);
         // The forced first segment crosses the ring: it must be flagged.
@@ -1409,7 +1267,7 @@ mod tests {
         let sections = wall(28.0, 36.3, 36.7);
         let coastline = sections.index();
         let coords = [[28.02, 36.4], [28.02, 36.5], [28.02, 36.6]];
-        let out = smooth_indices(&coords, &[255; 3], &coastline, 2.0, false, true);
+        let out = smooth_indices(&coords, &[255; 3], &coastline, 2.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 1, 2]);
         assert!(
             out.land_segs.is_empty(),
@@ -1424,7 +1282,7 @@ mod tests {
         let sections = wall(0.5, -1.0, 1.0);
         let coastline = sections.index();
         let coords = [[0.0, 0.0], [0.3, 0.0], [0.8, 0.0]];
-        let out = smooth_indices(&coords, &[255; 3], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 3], &coastline, 0.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 1, 2]);
         assert_eq!(out.land_segs, vec![1]);
     }
@@ -1436,9 +1294,9 @@ mod tests {
         let sections = wall(28.0, 36.45, 36.55);
         let coastline = sections.index();
         let coords = [[28.05, 36.3], [28.15, 36.5], [28.05, 36.7]];
-        let loose = smooth_indices(&coords, &[255; 3], &coastline, 2.0, false, true);
+        let loose = smooth_indices(&coords, &[255; 3], &coastline, 2.0, DEFAULT);
         assert_eq!(loose.kept, vec![0, 2]);
-        let strict = smooth_indices(&coords, &[255; 3], &coastline, 3.0, false, true);
+        let strict = smooth_indices(&coords, &[255; 3], &coastline, 3.0, DEFAULT);
         assert_eq!(
             strict.kept,
             vec![0, 1, 2],
@@ -1454,7 +1312,7 @@ mod tests {
         let sections = wall(28.0, 36.45, 36.55);
         let coastline = sections.index();
         let coords = [[28.05, 36.3], [28.15, 36.5], [28.05, 36.7]];
-        let out = smooth_indices(&coords, &[20, 255, 20], &coastline, 3.0, false, true);
+        let out = smooth_indices(&coords, &[20, 255, 20], &coastline, 3.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 2]);
         assert!(out.land_segs.is_empty());
     }
@@ -1479,7 +1337,7 @@ mod tests {
         let sections = wall(0.5, -0.3, 0.1);
         let coastline = sections.index();
         let coords = climb_past_wall();
-        let out = smooth_indices(&coords, &[255; 6], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 6], &coastline, 0.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 1, 5]);
         assert!(out.land_segs.is_empty());
     }
@@ -1502,7 +1360,7 @@ mod tests {
             [9.5, 0.2],
             [10.0, 0.0],
         ];
-        let out = smooth_indices(&coords, &[255; 7], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 7], &coastline, 0.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 1, 5, 6]);
         assert!(out.land_segs.is_empty());
     }
@@ -1528,7 +1386,7 @@ mod tests {
             [7.0, 1.2],
             [10.0, 0.0],
         ];
-        let out = smooth_indices(&coords, &[255; 8], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 8], &coastline, 0.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 2, 7]);
         assert!(out.land_segs.is_empty());
     }
@@ -1553,7 +1411,7 @@ mod tests {
             [10.0, 0.0],
             [10.5, 0.0],
         ];
-        let out = smooth_indices(&coords, &[255; 7], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 7], &coastline, 0.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 1, 5, 6]);
         assert_eq!(out.land_segs, vec![2]);
     }
@@ -1569,7 +1427,7 @@ mod tests {
         ]);
         let coastline = sections.index();
         let coords = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [2.0, 0.0]];
-        let out = smooth_indices(&coords, &[255; 4], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 4], &coastline, 0.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 1, 2, 3]);
         assert_eq!(out.land_segs, vec![0]);
     }
@@ -1594,7 +1452,7 @@ mod tests {
             [10.0, 0.0],
             [10.5, 0.0],
         ];
-        let out = smooth_indices(&coords, &[255; 8], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 8], &coastline, 0.0, DEFAULT);
         assert_eq!(out.kept, vec![0, 1, 5, 6, 7]);
         assert_eq!(out.land_segs, vec![3]);
     }
@@ -1645,8 +1503,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            false,
-            true,
+            DEFAULT,
         )
         .unwrap();
         assert_eq!(r.coordinates, vec![[0.0, 0.0], [0.1, 0.2]]);
@@ -1672,8 +1529,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            false,
-            true,
+            DEFAULT,
         )
         .unwrap();
         assert!(r.distance_nm.abs() < 1e-9);
@@ -1701,8 +1557,7 @@ mod tests {
             &knn,
             &mut buffers,
             2.0,
-            false,
-            true,
+            DEFAULT,
         );
         assert!(loose.is_some_and(|r| r.smooth_hops == 2));
 
@@ -1718,8 +1573,7 @@ mod tests {
             &knn,
             &mut buffers,
             3.0,
-            false,
-            true,
+            DEFAULT,
         );
         assert!(strict.is_none());
     }
@@ -1744,8 +1598,7 @@ mod tests {
             &knn,
             &mut buffers,
             3.0,
-            false,
-            true,
+            DEFAULT,
         );
         assert!(
             r.is_some_and(|r| r.coordinates.len() == 2),
@@ -1775,8 +1628,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            false,
-            true,
+            DEFAULT,
         )
         .unwrap();
 
@@ -1818,8 +1670,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            false,
-            true,
+            DEFAULT,
         )
         .unwrap();
 
@@ -1860,8 +1711,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            false,
-            true,
+            DEFAULT,
         )
         .expect("land pin must still produce a route");
         assert_eq!(r.coordinates.first().unwrap(), &[0.0, 0.0]);
@@ -1928,8 +1778,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            false,
-            true,
+            DEFAULT,
         )
         .expect("route must exist despite land pin");
 
@@ -2005,8 +1854,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            false,
-            true,
+            DEFAULT,
         )
         .expect("route must exist: both pins snap to the same node");
 
@@ -2044,8 +1892,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            false,
-            true,
+            DEFAULT,
         )
         .unwrap();
         assert!(r.land_legs.is_empty());
@@ -2141,7 +1988,16 @@ mod tests {
         let (g, [a, _, c, d]) =
             two_corner_graph([(75.0, 0.0), (88.0, 90.0), (60.0, 90.0), (75.0, 180.0)]);
         let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
-        let (path, _) = astar(&g, a, d, &mut buffers, None, true, true, None).unwrap();
+        let (path, _) = astar(
+            &g,
+            a,
+            d,
+            &mut buffers,
+            None,
+            &Closures::new(true, true),
+            None,
+        )
+        .unwrap();
         assert_eq!(path, vec![a, c, d], "arctic=true must not open the ice cap");
     }
 
@@ -2151,30 +2007,23 @@ mod tests {
         let (g, [a, b, c, d]) =
             two_corner_graph([(30.2, 32.4), (30.47, 32.35), (30.47, 34.0), (30.8, 32.3)]);
         let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
-        let (open, _) = astar(&g, a, d, &mut buffers, None, false, true, None).unwrap();
+        let (open, _) = astar(&g, a, d, &mut buffers, None, DEFAULT, None).unwrap();
         assert_eq!(open, vec![a, b, d]);
         buffers.reset();
-        let (closed, _) = astar(&g, a, d, &mut buffers, None, false, false, None).unwrap();
+        let (closed, _) = astar(
+            &g,
+            a,
+            d,
+            &mut buffers,
+            None,
+            &Closures::new(false, false),
+            None,
+        )
+        .unwrap();
         assert_eq!(closed, vec![a, c, d]);
         // A smoothing shortcut across the cut is blocked too.
-        assert!(!segment_blocked(32.4, 30.2, 32.3, 30.8, false, true));
-        assert!(segment_blocked(32.4, 30.2, 32.3, 30.8, false, false));
-    }
-
-    #[test]
-    fn closed_canals_close_their_regions() {
-        let region = |lat: f64, lon: f64| {
-            u64::from(
-                h3o::LatLng::new(lat, lon)
-                    .unwrap()
-                    .to_cell(h3o::Resolution::Three),
-            )
-        };
-        let closed = closed_canal_regions(false);
-        assert!(closed.contains(&region(30.47, 32.35)), "Suez");
-        assert!(!closed.contains(&region(0.0, -140.0)), "no canal there");
-        assert!(closed.is_sorted());
-        assert!(closed_canal_regions(true).is_empty(), "canals are open");
+        assert!(!Closures::new(false, true).segment_closed(32.4, 30.2, 32.3, 30.8));
+        assert!(Closures::new(false, false).segment_closed(32.4, 30.2, 32.3, 30.8));
     }
 
     #[test]
@@ -2183,10 +2032,19 @@ mod tests {
         let (g, [a, b, c, d]) =
             two_corner_graph([(74.0, -80.0), (74.5, -97.0), (55.0, -100.0), (74.0, -125.0)]);
         let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
-        let (closed, _) = astar(&g, a, d, &mut buffers, None, false, true, None).unwrap();
+        let (closed, _) = astar(&g, a, d, &mut buffers, None, DEFAULT, None).unwrap();
         assert_eq!(closed, vec![a, c, d]);
         buffers.reset();
-        let (open, _) = astar(&g, a, d, &mut buffers, None, true, true, None).unwrap();
+        let (open, _) = astar(
+            &g,
+            a,
+            d,
+            &mut buffers,
+            None,
+            &Closures::new(true, true),
+            None,
+        )
+        .unwrap();
         assert_eq!(open, vec![a, b, d]);
     }
 
@@ -2209,8 +2067,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            false,
-            true,
+            DEFAULT,
         );
         assert!(closed.is_none(), "direct line must not cut through the NWP");
         let open = compute_route(
@@ -2223,8 +2080,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            true,
-            true,
+            &Closures::new(true, true),
         );
         assert!(open.is_some_and(|r| r.smooth_hops == 2));
     }
@@ -2235,37 +2091,43 @@ mod tests {
         let coastline = sections.index();
         // Detour south of the NWP box; the first-to-last line crosses it.
         let coords = [[-80.0, 74.0], [-98.0, 60.0], [-125.0, 74.0]];
-        let closed = smooth_indices(&coords, &[255; 3], &coastline, 0.0, false, true);
+        let closed = smooth_indices(&coords, &[255; 3], &coastline, 0.0, DEFAULT);
         assert_eq!(closed.kept, vec![0, 1, 2]);
-        let open = smooth_indices(&coords, &[255; 3], &coastline, 0.0, true, true);
+        let open = smooth_indices(
+            &coords,
+            &[255; 3],
+            &coastline,
+            0.0,
+            &Closures::new(true, true),
+        );
         assert_eq!(open.kept, vec![0, 2]);
     }
 
     #[test]
     fn segment_blocked_edges() {
         assert!(
-            segment_blocked(0.0, 79.0, 10.0, 81.0, true, true),
+            Closures::new(true, true).segment_closed(0.0, 79.0, 10.0, 81.0),
             "enters the ice cap"
         );
         assert!(
-            !segment_blocked(0.0, 79.0, 60.0, 79.0, false, true),
+            !Closures::new(false, true).segment_closed(0.0, 79.0, 60.0, 79.0),
             "stays under the cap"
         );
         assert!(
-            segment_blocked(-80.0, 74.0, -125.0, 74.0, false, true),
+            Closures::new(false, true).segment_closed(-80.0, 74.0, -125.0, 74.0),
             "crosses NWP box"
         );
-        assert!(!segment_blocked(-80.0, 74.0, -125.0, 74.0, true, true));
+        assert!(!Closures::new(true, true).segment_closed(-80.0, 74.0, -125.0, 74.0));
         assert!(
-            segment_blocked(90.0, 77.0, 115.0, 77.0, false, true),
+            Closures::new(false, true).segment_closed(90.0, 77.0, 115.0, 77.0),
             "crosses NSR box"
         );
         assert!(
-            !segment_blocked(-80.0, 60.0, -125.0, 60.0, false, true),
+            !Closures::new(false, true).segment_closed(-80.0, 60.0, -125.0, 60.0),
             "south of both"
         );
         // Antimeridian-crossing segments are nowhere near either box.
-        assert!(!segment_blocked(179.0, 70.0, -179.0, 70.0, false, true));
+        assert!(!Closures::new(false, true).segment_closed(179.0, 70.0, -179.0, 70.0));
     }
 
     /// Issue #65: the great circle of the Saint-Nazaire -> Bahamas leg
@@ -2288,7 +2150,7 @@ mod tests {
         let sections = belle_ile();
         let coastline = sections.index();
         let coords = [SAINT_NAZAIRE, [-5.0, 46.5], BAHAMAS];
-        let out = smooth_indices(&coords, &[255; 3], &coastline, 0.0, false, true);
+        let out = smooth_indices(&coords, &[255; 3], &coastline, 0.0, DEFAULT);
         assert_eq!(
             out.kept,
             vec![0, 1, 2],
@@ -2304,7 +2166,7 @@ mod tests {
         let [lon1, lat1] = SAINT_NAZAIRE;
         let [lon2, lat2] = BAHAMAS;
         assert!(!direct_line_ok(
-            &coastline, lat1, lon1, lat2, lon2, 0.0, false, true
+            &coastline, lat1, lon1, lat2, lon2, 0.0, DEFAULT
         ));
     }
 
@@ -2328,8 +2190,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            false,
-            true,
+            DEFAULT,
         )
         .unwrap();
         assert_eq!(r.coordinates.first(), Some(&[0.0, 0.0]));
@@ -2381,8 +2242,7 @@ mod tests {
             &knn,
             &mut buffers,
             0.0,
-            false,
-            true,
+            DEFAULT,
         )
         .expect("route must exist despite land pin");
         assert!(r.coordinates.len() > 3, "long water leg must be densified");
