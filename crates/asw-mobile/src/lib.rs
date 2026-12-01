@@ -4,6 +4,7 @@
 
 use asw_core::astar_pool::AstarBuffers;
 use asw_core::graph::RoutingGraph;
+use asw_core::routing::{RouteError, RouteRequest};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -294,18 +295,16 @@ impl Graph {
         arctic: bool,
         canals: bool,
     ) -> Result<Route, AswError> {
-        for (name, lat, lon) in [("from", from_lat, from_lon), ("to", to_lat, to_lon)] {
-            if !valid_point(lat, lon) {
-                return Err(AswError::InvalidArgument {
-                    detail: format!("{name} is not a finite lat/lon within -90..90 and -180..180"),
-                });
-            }
-        }
-        if !shore_buffer_nm.is_finite() || !(0.0..=5.0).contains(&shore_buffer_nm) {
-            return Err(AswError::InvalidArgument {
-                detail: "shore_buffer_nm must be between 0 and 5 nautical miles".into(),
-            });
-        }
+        let request = RouteRequest {
+            shore_buffer_nm,
+            arctic,
+            canals,
+            ..RouteRequest::new(from_lat, from_lon, to_lat, to_lon)
+        };
+        // Reject bad arguments before waiting for the buffer set.
+        request.validate().map_err(|e| AswError::InvalidArgument {
+            detail: e.to_string(),
+        })?;
         // A panic inside must not poison the mutex for the next call: the
         // lock is taken inside the unwind boundary and dropped before it is
         // left, and a poisoned lock is recovered anyway.
@@ -317,24 +316,9 @@ impl Graph {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let buffers =
                 slot.get_or_insert_with(|| AstarBuffers::new(self.inner.num_nodes() as usize));
-            // Reset before the search, not after: a panic mid-route would
-            // otherwise leave the previous generation's closed flags and
-            // heuristics live for the next call.
-            buffers.reset();
-            let knn = |lat: f64, lon: f64| self.inner.nearest_node(lat, lon);
-            let result = asw_core::routing::compute_route(
-                &self.inner,
-                from_lat,
-                from_lon,
-                to_lat,
-                to_lon,
-                &self.inner.coastline(),
-                &knn,
-                buffers,
-                shore_buffer_nm,
-                arctic,
-                canals,
-            );
+            // `route` resets the buffers before the search, so a panic
+            // mid-route leaves nothing live for the next call.
+            let result = asw_core::routing::route(&self.inner, &request, buffers);
             maybe_panic_after_search();
             result
         }));
@@ -342,8 +326,11 @@ impl Graph {
             Err(payload) => Err(AswError::Internal {
                 detail: panic_message(payload),
             }),
-            Ok(None) => Err(AswError::NoRoute),
-            Ok(Some(r)) => Ok(Route {
+            Ok(Err(RouteError::NoRoute)) => Err(AswError::NoRoute),
+            Ok(Err(e)) => Err(AswError::InvalidArgument {
+                detail: e.to_string(),
+            }),
+            Ok(Ok(r)) => Ok(Route {
                 coordinates: r
                     .coordinates
                     .iter()
@@ -352,7 +339,7 @@ impl Graph {
                         lon: c[0],
                     })
                     .collect(),
-                distance_nm: r.distance_nm,
+                distance_nm: r.rounded_distance_nm(),
                 land_legs: r.land_legs.iter().map(|&i| i as u32).collect(),
             }),
         }
@@ -552,6 +539,15 @@ mod tests {
     }
 
     #[test]
+    fn route_distance_is_rounded_to_a_tenth_like_http() {
+        let (dir, path) = chain_graph_path(vec![]);
+        let g = open_graph(path.to_string_lossy().into_owned()).unwrap();
+        let r = g.route(36.0, 26.0, 37.0, 28.0, 0.0, false, true).unwrap();
+        assert_eq!(r.distance_nm, (r.distance_nm * 10.0).round() / 10.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn route_through_the_graph_when_the_direct_line_is_blocked() {
         // A wall at lon 27.5 blocks the direct line, so the route goes through
         // the graph. The chain's own hop 27.0 -> 28.0 crosses the wall too and
@@ -686,9 +682,14 @@ mod tests {
             Err(AswError::InvalidArgument { .. })
         ));
         assert!(matches!(
-            g.route(36.0, 26.0, 37.0, 181.0, 0.0, false, true),
+            g.route(36.0, 26.0, 37.0, f64::NAN, 0.0, false, true),
             Err(AswError::InvalidArgument { .. })
         ));
+        // A lon past the antimeridian is wrapped: 388 is routed as 28.
+        assert_eq!(
+            g.route(36.0, 26.0, 37.0, 388.0, 0.0, false, true),
+            g.route(36.0, 26.0, 37.0, 28.0, 0.0, false, true)
+        );
         assert_eq!(g.is_water(f64::NAN, 26.0), Water::Unknown);
         assert_eq!(g.is_water(95.0, 26.0), Water::Unknown);
         assert_eq!(g.is_water(36.0, -181.0), Water::Unknown);

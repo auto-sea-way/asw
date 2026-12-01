@@ -16,21 +16,22 @@ use tracing::info;
 use crate::shapefile::Bbox;
 
 /// Check if a cell's center falls within any passage corridor bbox.
-fn in_passage_corridor(cell: CellIndex, corridors: &[(f64, f64, f64, f64)]) -> bool {
+fn in_passage_corridor(cell: CellIndex, corridors: &[Bbox]) -> bool {
     if corridors.is_empty() {
         return false;
     }
     let (lat, lon) = cell_center(cell);
     let m_lat = 2.0 * cell_radius_deg(cell);
     let m_lon = m_lat / lat.to_radians().cos().max(0.01);
-    corridors
-        .iter()
-        .any(|&(min_lon, min_lat, max_lon, max_lat)| {
-            lon >= min_lon - m_lon
-                && lon <= max_lon + m_lon
-                && lat >= min_lat - m_lat
-                && lat <= max_lat + m_lat
-        })
+    corridors.iter().any(|b| {
+        Bbox::new(
+            b.min_lon - m_lon,
+            b.min_lat - m_lat,
+            b.max_lon + m_lon,
+            b.max_lat + m_lat,
+        )
+        .contains(lat, lon)
+    })
 }
 
 /// Generate all navigable H3 cells via adaptive multi-resolution cascade
@@ -86,8 +87,7 @@ pub fn generate_cells(
     // during the cascade, because narrow waterways (e.g. 25m-wide Corinth Canal)
     // are smaller than intermediate H3 cells — the canal only becomes visible
     // at very high resolutions (res-12 to res-14), so ancestors must survive until then.
-    let passage_corridors: Vec<(f64, f64, f64, f64)> =
-        passages.iter().map(|p| p.corridor).collect();
+    let passage_corridors: Vec<Bbox> = passages.iter().map(|p| p.corridor).collect();
 
     // Step 3: Cascade — for each tier, classify keep/refine, then expand refinements
     let mut cell_map = HashMap::new();
@@ -355,17 +355,9 @@ fn build_zone_lookup(passages: &[Passage], bbox: Option<Bbox>) -> Result<HashMap
     let zone_res = Resolution::try_from(ZONE_RESOLUTION).expect("invalid zone resolution");
 
     for passage in passages {
-        let (p_min_lon, p_min_lat, p_max_lon, p_max_lat) = passage.corridor;
-
         // Skip if corridor doesn't overlap with build bbox
-        if let Some((b_min_lon, b_min_lat, b_max_lon, b_max_lat)) = bbox {
-            if p_max_lon < b_min_lon
-                || p_min_lon > b_max_lon
-                || p_max_lat < b_min_lat
-                || p_min_lat > b_max_lat
-            {
-                continue;
-            }
+        if bbox.is_some_and(|b| !passage.corridor.intersects(&b)) {
+            continue;
         }
 
         let zone_cells = generate_covering_cells(Some(passage.corridor), zone_res)?;
@@ -490,7 +482,12 @@ pub(crate) fn make_progress(len: usize, label: &str) -> ProgressBar {
 /// Generate H3 cells covering a bbox (or global) at given resolution.
 fn generate_covering_cells(bbox: Option<Bbox>, res: Resolution) -> Result<Vec<CellIndex>> {
     match bbox {
-        Some((min_lon, min_lat, max_lon, max_lat)) => {
+        Some(Bbox {
+            min_lon,
+            min_lat,
+            max_lon,
+            max_lat,
+        }) => {
             let polygon = geo::Polygon::new(
                 LineString::from(vec![
                     (min_lon, min_lat),
@@ -530,7 +527,7 @@ mod tests {
     fn zone_split_recognizes_zone_children() {
         let passages = vec![Passage {
             name: "Test passage",
-            corridor: (0.0, 0.0, 1.0, 1.0),
+            corridor: Bbox::new(0.0, 0.0, 1.0, 1.0),
             leaf_resolution: 12,
             geofabrik_url: None,
             cut: None,
@@ -559,13 +556,13 @@ mod tests {
     /// cascade drops it as land and the channel gets no cells (Randers Fjord).
     #[test]
     fn corridor_protects_every_ancestor_of_its_cells() {
-        let corridor = (10.10, 56.460, 10.12, 56.461); // ~110 m tall
+        let corridor = Bbox::new(10.10, 56.460, 10.12, 56.461); // ~110 m tall
         let res12 = Resolution::try_from(12).unwrap();
         let cells = generate_covering_cells(Some(corridor), res12).expect("covering");
         assert!(!cells.is_empty());
         for cell in cells {
             let (lat, lon) = cell_center(cell);
-            if !(lon >= corridor.0 && lon <= corridor.2 && lat >= corridor.1 && lat <= corridor.3) {
+            if !corridor.contains(lat, lon) {
                 continue;
             }
             for r in 4..12 {
@@ -582,7 +579,7 @@ mod tests {
     fn zone_split_is_empty_lookup_passthrough() {
         let zone_lookup: HashMap<CellIndex, u8> = HashMap::new();
         let base_res = Resolution::try_from(H3_RES_BASE).expect("invalid base resolution");
-        let current_water = generate_covering_cells(Some((0.0, 0.0, 1.0, 1.0)), base_res)
+        let current_water = generate_covering_cells(Some(Bbox::new(0.0, 0.0, 1.0, 1.0)), base_res)
             .expect("generate_covering_cells");
 
         let (zone, normal) = split_zone_candidates(current_water.clone(), &zone_lookup);

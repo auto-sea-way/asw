@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 /// Bounding box: (min_lon, min_lat, max_lon, max_lat)
-pub type Bbox = (f64, f64, f64, f64);
+pub use asw_core::passages::Bbox;
 
 /// Find all .shp files in a directory.
 fn find_shp_files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -65,11 +65,10 @@ pub fn load_land_polygons(shp_path: &Path) -> Result<LandIndex> {
 }
 
 pub fn polygon_intersects_bbox(poly: &Polygon<f64>, bbox: Bbox) -> bool {
-    let (min_lon, min_lat, max_lon, max_lat) = bbox;
     let Some(r) = poly.bounding_rect() else {
         return false;
     };
-    !(r.max().x < min_lon || r.min().x > max_lon || r.max().y < min_lat || r.min().y > max_lat)
+    bbox.intersects(&Bbox::new(r.min().x, r.min().y, r.max().x, r.max().y))
 }
 
 /// Download and extract the land polygons shapefile.

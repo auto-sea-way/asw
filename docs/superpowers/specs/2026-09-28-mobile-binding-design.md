@@ -54,7 +54,8 @@ Graph.is_water(lat: f64, lon: f64) -> Water
 
 Graph.route(from_lat, from_lon, to_lat, to_lon: f64, shore_buffer_nm: f64)
     -> Result<Route, AswError>
-    asw_core::routing::compute_route with the graph's own nearest_node and coastline.
+    asw_core::routing::route (the graph's own nearest_node and coastline).
+    distance_nm is rounded to 0.1 nm, as in the HTTP response.
 
 Route { coordinates: Vec<Coordinate>, distance_nm: f64, land_legs: Vec<u32> }
 Coordinate { lat: f64, lon: f64 }
