@@ -209,13 +209,6 @@ fn parse_bbox(s: &str) -> Result<(f64, f64, f64, f64)> {
     Ok((parts[0], parts[1], parts[2], parts[3]))
 }
 
-fn resolve_ssh_key(ssh_key: Option<PathBuf>) -> Result<PathBuf> {
-    match ssh_key {
-        Some(p) => Ok(p),
-        None => asw_cloud::ssh::find_ssh_key(),
-    }
-}
-
 /// Warn (non-fatal) if `dir`'s git working tree has uncommitted changes:
 /// the cloud build uploads `git archive HEAD`, so they are silently excluded.
 fn warn_if_dirty(dir: &Path) {
@@ -375,7 +368,7 @@ fn main() -> Result<()> {
                 ssh_key,
                 src,
             } => {
-                let ssh_key_path = resolve_ssh_key(ssh_key)?;
+                let ssh_key_path = ssh_key.map_or_else(asw_cloud::ssh::find_ssh_key, Ok)?;
                 let bbox = bbox.map(|b| parse_bbox(&b)).transpose()?;
 
                 warn_if_dirty(&src);
@@ -395,7 +388,7 @@ fn main() -> Result<()> {
                 hetzner_token,
                 ssh_key,
             } => {
-                let ssh_key_path = resolve_ssh_key(ssh_key)?;
+                let ssh_key_path = ssh_key.map_or_else(asw_cloud::ssh::find_ssh_key, Ok)?;
                 let ip = asw_cloud::hetzner::provision(&hetzner_token, &ssh_key_path)?;
                 println!("Server ready: {}", ip);
             }

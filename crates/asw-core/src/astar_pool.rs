@@ -95,10 +95,10 @@ pub const DEFAULT_POOL_SIZE: usize = 2;
 
 /// Pool of reusable A* buffer sets behind a simple Mutex<Vec>.
 ///
-/// `acquire()` allocates a fresh buffer set if the pool is empty (always the
-/// case for the first `size` acquires), so a caller is never blocked; the caller is expected to cap concurrency at `size`
-/// (see `asw-serve::state::ServerState::route_permits`) so that never
-/// happens in steady state.
+/// `acquire()` allocates a fresh buffer set if the pool is empty, so a
+/// caller is never blocked. The caller is expected to cap concurrency at
+/// `DEFAULT_POOL_SIZE` (see `asw-serve::state::ServerState::route_permits`),
+/// so the pool never holds more sets than that.
 pub struct AstarPool {
     buffers: std::sync::Mutex<Vec<AstarBuffers>>,
     num_nodes: usize,
@@ -107,9 +107,9 @@ pub struct AstarPool {
 impl AstarPool {
     /// Buffer sets are allocated on first `acquire` and kept after
     /// `release`, so a process that never routes never pays for them.
-    pub fn new(num_nodes: usize, size: usize) -> Self {
+    pub fn new(num_nodes: usize) -> Self {
         Self {
-            buffers: std::sync::Mutex::new(Vec::with_capacity(size)),
+            buffers: std::sync::Mutex::new(Vec::new()),
             num_nodes,
         }
     }
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn pool_new_allocates_nothing_until_acquire() {
-        let pool = AstarPool::new(1_000_000, 2);
+        let pool = AstarPool::new(1_000_000);
         assert_eq!(pool.buffers.lock().unwrap().len(), 0);
         let buf = pool.acquire();
         assert_eq!(buf.g_score.len(), 1_000_000);
@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn pool_acquire_and_release() {
-        let pool = AstarPool::new(50, 2);
+        let pool = AstarPool::new(50);
 
         // Acquire a buffer
         let mut buf = pool.acquire();
@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn pool_concurrent_acquire() {
-        let pool = std::sync::Arc::new(AstarPool::new(10, 2));
+        let pool = std::sync::Arc::new(AstarPool::new(10));
         let mut handles = vec![];
 
         for _ in 0..4 {

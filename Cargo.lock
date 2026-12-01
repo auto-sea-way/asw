@@ -185,7 +185,6 @@ dependencies = [
  "rayon",
  "reqwest",
  "rstar 0.13.0",
- "serde",
  "shapefile",
  "time",
  "tracing",
