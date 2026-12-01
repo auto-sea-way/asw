@@ -313,10 +313,6 @@ impl RoutingGraph {
         &self.version
     }
 
-    pub fn num_coast_runs(&self) -> u32 {
-        self.num_runs
-    }
-
     /// All node H3 ids, strictly ascending. Index = node id.
     pub fn node_h3s(&self) -> &[u64] {
         self.section(SEC_NODE_H3)
@@ -495,11 +491,6 @@ impl GraphBuilder {
     pub fn add_edge(&mut self, src: u32, dst: u32) {
         self.edges.push((src, dst));
         self.edges.push((dst, src));
-    }
-
-    /// Add a one-way edge.
-    pub fn add_directed_edge(&mut self, src: u32, dst: u32) {
-        self.edges.push((src, dst));
     }
 
     /// Keep only the largest connected component, renumbering node ids and

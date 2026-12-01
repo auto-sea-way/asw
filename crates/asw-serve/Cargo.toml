@@ -6,7 +6,6 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 asw-core = { path = "../asw-core" }
-h3o.workspace = true
 axum = "0.8"
 tokio = { version = "1", features = ["sync", "rt"] }
 serde.workspace = true
@@ -16,5 +15,6 @@ subtle = "2"
 tower-http = { version = "0.7", features = ["cors"] }
 
 [dev-dependencies]
+h3o.workspace = true
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["macros", "rt"] }

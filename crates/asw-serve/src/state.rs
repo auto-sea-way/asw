@@ -53,10 +53,7 @@ impl AppState {
     /// Build AppState from an opened RoutingGraph. The coastline index is a
     /// view over the mapped file, so nothing is built here.
     pub fn new(graph: RoutingGraph) -> Self {
-        let astar_pool = asw_core::astar_pool::AstarPool::new(
-            graph.num_nodes() as usize,
-            asw_core::astar_pool::DEFAULT_POOL_SIZE,
-        );
+        let astar_pool = asw_core::astar_pool::AstarPool::new(graph.num_nodes() as usize);
         Self { graph, astar_pool }
     }
 }
