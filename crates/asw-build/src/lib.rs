@@ -4,6 +4,7 @@ pub mod coastline;
 pub mod edges;
 pub mod land_edges;
 pub mod land_index;
+pub mod nearby_land;
 pub mod pipeline;
 pub mod shapefile;
 pub mod shore;

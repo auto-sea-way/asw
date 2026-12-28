@@ -1,4 +1,5 @@
 use crate::land_index::LandIndex;
+use crate::nearby_land::NearbyLand;
 use anyhow::Result;
 use asw_core::coast::CoastlineIndex;
 use asw_core::h3::{cell_boundary, cell_center, cell_polygon};
@@ -153,7 +154,8 @@ pub fn generate_cells(
             .par_iter()
             .flat_map(|&parent_cell| {
                 pb.inc(1);
-                if !land.touches_cell(parent_cell) {
+                let nearby = NearbyLand::around(land, parent_cell);
+                if !nearby.touches(parent_cell) {
                     return parent_cell.children(next_resolution).collect();
                 }
                 // Outside the passage zones the leaf cells are final: only pure
@@ -161,14 +163,12 @@ pub fn generate_cells(
                 if next_res == H3_RES_LEAF && !in_zone(parent_cell) {
                     return parent_cell
                         .children(next_resolution)
-                        .filter(|&child| !land.touches_cell(child))
+                        .filter(|&child| !nearby.touches(child))
                         .collect();
                 }
                 parent_cell
                     .children(next_resolution)
-                    .filter(|&child| {
-                        !land.holds_cell(child) || in_passage_corridor(child, corridors)
-                    })
+                    .filter(|&child| !nearby.holds(child) || in_passage_corridor(child, corridors))
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -413,9 +413,9 @@ fn classify_by_parent(
         .flat_map_iter(|kids| {
             pb.inc(kids.len() as u64);
             let parent = kids[0].parent(parent_res).expect("parent");
-            let water = !land.touches_cell(parent);
-            kids.iter()
-                .map(move |&c| (c, water || !land.touches_cell(c)))
+            let nearby = NearbyLand::around(land, parent);
+            let water = !nearby.touches(parent);
+            kids.iter().map(move |&c| (c, water || !nearby.touches(c)))
         })
         .partition_map(|(cell, pure)| split(cell, pure))
 }

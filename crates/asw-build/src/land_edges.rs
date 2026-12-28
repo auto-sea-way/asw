@@ -14,7 +14,7 @@ use geo::{BoundingRect, Coord, Intersects, Line, LineString, Polygon};
 const GROUP: usize = 32;
 
 /// min x, min y, max x, max y
-type Span = [f64; 4];
+pub type Span = [f64; 4];
 
 fn overlap(a: &Span, b: &Span) -> bool {
     a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
@@ -101,7 +101,7 @@ impl LandEdges {
         }
     }
 
-    fn edges<'a>(
+    pub fn edges<'a>(
         &'a self,
         land: &'a Polygon<f64>,
         query: Span,
@@ -114,7 +114,7 @@ impl LandEdges {
 
     /// Is a point that lies on no edge inside the land? Counts the edges a
     /// ray to the east crosses.
-    fn holds_point(&self, land: &Polygon<f64>, p: Coord<f64>) -> bool {
+    pub fn holds_point(&self, land: &Polygon<f64>, p: Coord<f64>) -> bool {
         self.edges(land, [p.x, p.y, f64::INFINITY, p.y])
             .filter(|l| {
                 let up = l.start.y <= p.y && p.y < l.end.y;
