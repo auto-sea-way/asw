@@ -1,5 +1,8 @@
 use crate::coast::{CoastlineIndex, CoastlineSections, GRID_CELLS};
+use crate::parallel::{as_atomic, in_parallel, Components};
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Quantization unit for `shore_dist`: 0.02 nm (~37 m) per step.
 pub const SHORE_DIST_UNIT_NM: f64 = 0.02;
@@ -459,11 +462,13 @@ impl Iterator for NeighborIter<'_> {
 
 #[derive(Default)]
 pub struct GraphBuilder {
-    /// (h3_index, shore_dist_q) per node, in the order added (must be
-    /// strictly ascending by H3).
-    nodes: Vec<(u64, u8)>,
-    /// (src, dst)
-    edges: Vec<(u32, u32)>,
+    /// H3 index per node, in the order added (must be strictly ascending).
+    node_h3: Vec<u64>,
+    /// Quantized shore distance per node.
+    shore_dist: Vec<u8>,
+    /// Node pairs, each connected both ways. An edge given twice, or once in
+    /// each direction, is stored once.
+    pub edges: Vec<(u32, u32)>,
     /// Coastline runs as (lon, lat) degrees.
     pub coastline_runs: Vec<Vec<(f64, f64)>>,
     /// Stored in the header; at most 63 bytes.
@@ -481,8 +486,9 @@ impl GraphBuilder {
 
     /// Add a node with its quantized shore distance. Returns node ID.
     pub fn add_node(&mut self, h3_index: u64, shore_dist_q: u8) -> u32 {
-        let id = self.nodes.len() as u32;
-        self.nodes.push((h3_index, shore_dist_q));
+        let id = self.node_h3.len() as u32;
+        self.node_h3.push(h3_index);
+        self.shore_dist.push(shore_dist_q);
         id
     }
 
@@ -490,140 +496,142 @@ impl GraphBuilder {
     /// centre-to-centre haversine at query time.
     pub fn add_edge(&mut self, src: u32, dst: u32) {
         self.edges.push((src, dst));
-        self.edges.push((dst, src));
     }
 
     /// Keep only the largest connected component, renumbering node ids and
     /// preserving H3 order. Returns self unchanged when already connected.
     pub fn prune_to_main_component(mut self) -> Self {
-        let n = self.nodes.len();
-        let labels = component_labels(n, &self.edges);
-        let mut comp_sizes: std::collections::HashMap<u32, usize> =
-            std::collections::HashMap::new();
-        for &root in &labels {
-            *comp_sizes.entry(root).or_insert(0) += 1;
+        let n = self.node_h3.len();
+        let components = Components::new(n);
+        in_parallel(self.edges.len(), |part| {
+            for &(a, b) in &self.edges[part] {
+                components.join(a, b);
+            }
+        });
+        let labels = components.labels();
+        // Node count per component, at the position of its label.
+        let mut sizes = vec![0usize; n];
+        for &label in &labels {
+            sizes[label as usize] += 1;
         }
-        let Some((&main_root, &main_count)) = comp_sizes.iter().max_by_key(|(_, c)| **c) else {
+        let Some(main) = (0..n).max_by_key(|&label| sizes[label]) else {
             return self;
         };
-        if main_count == n {
+        if sizes[main] == n {
             return self;
         }
         tracing::info!(
             "Pruning {} nodes in {} small components (keeping {} in main component)",
-            n - main_count,
-            comp_sizes.len() - 1,
-            main_count,
+            n - sizes[main],
+            sizes.iter().filter(|&&size| size > 0).count() - 1,
+            sizes[main],
         );
-        let mut old_to_new: Vec<Option<u32>> = vec![None; n];
-        let mut kept = Vec::with_capacity(main_count);
-        for (old, node) in self.nodes.iter().enumerate() {
-            if labels[old] == main_root {
-                old_to_new[old] = Some(kept.len() as u32);
-                kept.push(*node);
+        let kept = |node: u32| labels[node as usize] == main as u32;
+        let mut new_id = vec![0u32; n];
+        let mut count = 0;
+        for (old, new) in new_id.iter_mut().enumerate() {
+            if kept(old as u32) {
+                *new = count as u32;
+                self.node_h3[count] = self.node_h3[old];
+                self.shore_dist[count] = self.shore_dist[old];
+                count += 1;
             }
         }
-        self.edges = self
-            .edges
-            .iter()
-            .filter_map(|&(s, d)| Some((old_to_new[s as usize]?, old_to_new[d as usize]?)))
-            .collect();
-        self.nodes = kept;
+        self.node_h3.truncate(count);
+        self.shore_dist.truncate(count);
+        // Both ends of an edge are in one component.
+        self.edges.retain_mut(|(a, b)| {
+            let keep = kept(*a);
+            (*a, *b) = (new_id[*a as usize], new_id[*b as usize]);
+            keep
+        });
         self
     }
 
-    /// Encode the v5 file image. Panics on builder misuse (unsorted or
-    /// invalid H3 ids): the builder is the only writer, so this is the one
-    /// place the invariants are checked.
-    pub fn build_bytes(self) -> Vec<u8> {
-        for w in self.nodes.windows(2) {
-            assert!(
-                w[0].0 < w[1].0,
-                "nodes must be added in strictly ascending H3 order"
-            );
-        }
-        for &(h3, _) in &self.nodes {
-            assert!(
-                h3o::CellIndex::try_from(h3).is_ok(),
-                "invalid H3 index {h3:#x}"
-            );
+    /// Write the v5 file. Panics on builder misuse (unsorted or invalid H3
+    /// ids): the builder is the only writer, so this is the one place the
+    /// invariants are checked. `open` is called when everything is encoded, so
+    /// an existing file stays whole until then.
+    pub fn write_to<W: Write>(
+        self,
+        open: impl FnOnce() -> std::io::Result<W>,
+    ) -> std::io::Result<()> {
+        let node_h3 = &self.node_h3;
+        assert!(
+            node_h3.is_sorted_by(|a, b| a < b),
+            "nodes must be added in strictly ascending H3 order"
+        );
+        let invalid = in_parallel(node_h3.len(), |nodes| {
+            node_h3[nodes]
+                .iter()
+                .find(|&&h3| h3o::CellIndex::try_from(h3).is_err())
+        });
+        if let Some(h3) = invalid.into_iter().flatten().next() {
+            panic!("invalid H3 index {h3:#x}");
         }
         assert!(
             self.version.len() <= 63,
             "version string longer than 63 bytes"
         );
-        let num_nodes = self.nodes.len() as u32;
-        let node_h3: Vec<u64> = self.nodes.iter().map(|(h3, _)| *h3).collect();
-        let shore_dist: Vec<u8> = self.nodes.iter().map(|(_, q)| *q).collect();
 
-        // Group edges by source, sort and dedup targets per source
-        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); num_nodes as usize];
-        for &(src, dst) in &self.edges {
-            adj[src as usize].push(dst);
-        }
-        let mut edge_targets = Vec::new();
-        let mut offsets = Vec::with_capacity(num_nodes as usize + 1);
-        let mut num_edges = 0u32;
-        for list in &mut adj {
-            list.sort_unstable();
-            list.dedup();
-            offsets.push(edge_targets.len() as u32);
-            let mut prev = 0u32;
-            for &target in list.iter() {
-                crate::varint::encode(target - prev, &mut edge_targets);
-                prev = target;
-                num_edges += 1;
-            }
-        }
-        offsets.push(edge_targets.len() as u32);
-
-        let coarse = crate::coarse::CoarseSections::build(&node_h3, &adj);
-        drop(adj);
+        let adj = Adjacency::new(node_h3.len(), &self.edges);
+        drop(self.edges);
+        let coarse = crate::coarse::CoarseSections::build(node_h3, &adj);
+        let (offsets, edge_targets, num_edges) = adj.encode();
         let coast = CoastlineSections::from_runs(&self.coastline_runs);
 
-        let mut out = vec![0u8; HEADER_LEN];
-        let mut table: Vec<(u64, u64)> = Vec::with_capacity(SECTION_COUNT);
-        fn push<T: Plain>(out: &mut Vec<u8>, table: &mut Vec<(u64, u64)>, data: &[T]) {
-            while !out.len().is_multiple_of(8) {
-                out.push(0);
-            }
-            let bytes = bytes_of(data);
-            table.push((out.len() as u64, bytes.len() as u64));
-            out.extend_from_slice(bytes);
-        }
-        push(&mut out, &mut table, &node_h3);
-        push(&mut out, &mut table, &offsets);
-        push(&mut out, &mut table, &edge_targets);
-        push(&mut out, &mut table, &shore_dist);
-        push(&mut out, &mut table, &coast.runs);
-        push(&mut out, &mut table, &coast.bbox);
-        push(&mut out, &mut table, &coast.heads);
-        push(&mut out, &mut table, &coast.deltas);
-        push(&mut out, &mut table, &coast.grid_offsets);
-        push(&mut out, &mut table, &coast.grid_ids);
-        push(&mut out, &mut table, &coarse.region);
-        push(&mut out, &mut table, &coarse.rep);
-        push(&mut out, &mut table, &coarse.size);
-        push(&mut out, &mut table, &coarse.pos);
-        push(&mut out, &mut table, &coarse.offsets);
-        push(&mut out, &mut table, &coarse.targets);
-        while !out.len().is_multiple_of(8) {
-            out.push(0);
+        // In the order of the SEC_ numbers.
+        let sections: [&[u8]; SECTION_COUNT] = [
+            bytes_of(node_h3),
+            bytes_of(&offsets),
+            &edge_targets,
+            &self.shore_dist,
+            bytes_of(&coast.runs),
+            bytes_of(&coast.bbox),
+            bytes_of(&coast.heads),
+            bytes_of(&coast.deltas),
+            bytes_of(&coast.grid_offsets),
+            bytes_of(&coast.grid_ids),
+            bytes_of(&coarse.region),
+            bytes_of(&coarse.rep),
+            bytes_of(&coarse.size),
+            bytes_of(&coarse.pos),
+            bytes_of(&coarse.offsets),
+            bytes_of(&coarse.targets),
+        ];
+
+        let mut header = [0u8; HEADER_LEN];
+        let mut put = |at: usize, bytes: &[u8]| header[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &MAGIC);
+        put(VERSION_OFF, &[self.version.len() as u8]);
+        put(VERSION_OFF + 1, self.version.as_bytes());
+        put(NUM_NODES_OFF, &(node_h3.len() as u32).to_le_bytes());
+        put(NUM_EDGES_OFF, &num_edges.to_le_bytes());
+        put(NUM_RUNS_OFF, &((coast.runs.len() - 1) as u32).to_le_bytes());
+        let mut offset = HEADER_LEN;
+        for (i, section) in sections.iter().enumerate() {
+            put(TABLE_OFF + i * 16, &(offset as u64).to_le_bytes());
+            put(
+                TABLE_OFF + i * 16 + 8,
+                &(section.len() as u64).to_le_bytes(),
+            );
+            offset += section.len().next_multiple_of(8);
         }
 
-        out[..4].copy_from_slice(&MAGIC);
-        out[VERSION_OFF] = self.version.len() as u8;
-        out[VERSION_OFF + 1..VERSION_OFF + 1 + self.version.len()]
-            .copy_from_slice(self.version.as_bytes());
-        out[NUM_NODES_OFF..NUM_NODES_OFF + 4].copy_from_slice(&num_nodes.to_le_bytes());
-        out[NUM_EDGES_OFF..NUM_EDGES_OFF + 4].copy_from_slice(&num_edges.to_le_bytes());
-        out[NUM_RUNS_OFF..NUM_RUNS_OFF + 4]
-            .copy_from_slice(&((coast.runs.len() - 1) as u32).to_le_bytes());
-        for (i, (off, len)) in table.iter().enumerate() {
-            out[TABLE_OFF + i * 16..TABLE_OFF + i * 16 + 8].copy_from_slice(&off.to_le_bytes());
-            out[TABLE_OFF + i * 16 + 8..TABLE_OFF + i * 16 + 16]
-                .copy_from_slice(&len.to_le_bytes());
+        let mut out = open()?;
+        out.write_all(&header)?;
+        for section in sections {
+            out.write_all(section)?;
+            let padding = section.len().next_multiple_of(8) - section.len();
+            out.write_all(&[0; 8][..padding])?;
         }
+        Ok(())
+    }
+
+    /// The v5 file in memory.
+    pub fn build_bytes(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_to(|| Ok(&mut out)).expect("writing to memory");
         out
     }
 
@@ -633,58 +641,84 @@ impl GraphBuilder {
     }
 }
 
-/// Union-find with path compression and union by rank.
-pub(crate) struct UnionFind {
-    parent: Vec<u32>,
-    rank: Vec<u8>,
+/// The neighbors of each node, one list after another.
+pub(crate) struct Adjacency {
+    /// Where the list of each node starts, and the end of the last one.
+    starts: Vec<u32>,
+    targets: Vec<u32>,
 }
 
-impl UnionFind {
-    pub fn new(n: usize) -> Self {
-        debug_assert!(n <= u32::MAX as usize);
-        Self {
-            parent: (0..n as u32).collect(),
-            rank: vec![0; n],
-        }
-    }
-
-    pub fn find(&mut self, x: u32) -> u32 {
-        let mut root = x;
-        while self.parent[root as usize] != root {
-            root = self.parent[root as usize];
-        }
-        let mut cur = x;
-        while cur != root {
-            let next = self.parent[cur as usize];
-            self.parent[cur as usize] = root;
-            cur = next;
-        }
-        root
-    }
-
-    pub fn union(&mut self, a: u32, b: u32) {
-        let (ra, rb) = (self.find(a), self.find(b));
-        if ra == rb {
-            return;
-        }
-        match self.rank[ra as usize].cmp(&self.rank[rb as usize]) {
-            std::cmp::Ordering::Less => self.parent[ra as usize] = rb,
-            std::cmp::Ordering::Greater => self.parent[rb as usize] = ra,
-            std::cmp::Ordering::Equal => {
-                self.parent[rb as usize] = ra;
-                self.rank[ra as usize] += 1;
+impl Adjacency {
+    fn new(num_nodes: usize, edges: &[(u32, u32)]) -> Self {
+        assert!(edges.len() <= (u32::MAX / 2) as usize, "too many edges");
+        // Count the neighbors of node i in starts[i + 2], then sum up: that
+        // leaves the start of node i in starts[i + 1], which moves to its end,
+        // the start of node i + 1, while the list is filled.
+        let mut starts = vec![0u32; num_nodes + 2];
+        let counts = as_atomic(&mut starts);
+        in_parallel(edges.len(), |part| {
+            for &(a, b) in &edges[part] {
+                counts[a as usize + 2].fetch_add(1, Relaxed);
+                counts[b as usize + 2].fetch_add(1, Relaxed);
             }
+        });
+        for i in 2..starts.len() {
+            starts[i] += starts[i - 1];
         }
+        let mut targets = vec![0u32; edges.len() * 2];
+        let (next, slots) = (as_atomic(&mut starts), as_atomic(&mut targets));
+        in_parallel(edges.len(), |part| {
+            for &(a, b) in &edges[part] {
+                for (from, to) in [(a, b), (b, a)] {
+                    let slot = next[from as usize + 1].fetch_add(1, Relaxed);
+                    slots[slot as usize].store(to, Relaxed);
+                }
+            }
+        });
+        starts.pop();
+        Self { starts, targets }
     }
-}
 
-/// Union-find component root per node over an edge list.
-fn component_labels(n: usize, edges: &[(u32, u32)]) -> Vec<u32> {
-    let mut uf = UnionFind::new(n);
-    for &(a, b) in edges {
-        uf.union(a, b);
+    /// Neighbors of a node, in no particular order, possibly repeated.
+    pub fn of(&self, node: usize) -> &[u32] {
+        &self.targets[self.starts[node] as usize..self.starts[node + 1] as usize]
     }
-    (0..n as u32).map(|i| uf.find(i)).collect()
+
+    /// Sorted lists without repeats, as differences in varint encoding: the
+    /// byte offset per node, the bytes, and the number of targets.
+    fn encode(self) -> (Vec<u32>, Vec<u8>, u32) {
+        let parts = in_parallel(self.starts.len() - 1, |nodes| {
+            let mut bytes = Vec::new();
+            let mut ends = Vec::with_capacity(nodes.len());
+            let mut count = 0u32;
+            let mut list = Vec::new();
+            for node in nodes {
+                list.clear();
+                list.extend_from_slice(self.of(node));
+                list.sort_unstable();
+                list.dedup();
+                let mut prev = 0u32;
+                for &target in &list {
+                    crate::varint::encode(target - prev, &mut bytes);
+                    prev = target;
+                }
+                count += list.len() as u32;
+                ends.push(bytes.len() as u32);
+            }
+            (ends, bytes, count)
+        });
+        let mut offsets = Vec::with_capacity(self.starts.len());
+        offsets.push(0);
+        let mut all = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
+        let mut total = 0;
+        for (ends, bytes, count) in parts {
+            let base = all.len() as u32;
+            offsets.extend(ends.iter().map(|end| base + end));
+            all.extend_from_slice(&bytes);
+            total += count;
+        }
+        (offsets, all, total)
+    }
 }
 
 #[cfg(test)]

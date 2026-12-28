@@ -54,16 +54,9 @@ pub struct CoastlineSections {
 }
 
 impl CoastlineSections {
-    /// Runs are (lon, lat) polylines in degrees. Runs with fewer than two
-    /// points are dropped. A step longer than `MAX_DELTA` is subdivided into
-    /// equal collinear steps, so no edge is lost and every point round-trips
-    /// exactly to the microdegree.
-    pub fn from_runs(runs: &[Vec<(f64, f64)>]) -> Self {
-        Self::from_borrowed_runs(&runs.iter().map(Vec::as_slice).collect::<Vec<_>>())
-    }
-
-    /// Same as `from_runs`, for runs that are parts of longer ones.
-    pub fn from_borrowed_runs(runs: &[&[(f64, f64)]]) -> Self {
+    /// The runs, heads, deltas and boxes of some runs, and the grid cells each
+    /// of them lies in.
+    fn encode(runs: &[&[(f64, f64)]]) -> (Self, Vec<(u32, u32)>) {
         let mut out = Self {
             runs: vec![0],
             ..Self::default()
@@ -114,6 +107,36 @@ impl CoastlineSections {
                     cell_run.push(((row * GRID_COLS + col) as u32, id));
                 }
             }
+        }
+        (out, cell_run)
+    }
+
+    /// Runs are (lon, lat) polylines in degrees. Runs with fewer than two
+    /// points are dropped. A step longer than `MAX_DELTA` is subdivided into
+    /// equal collinear steps, so no edge is lost and every point round-trips
+    /// exactly to the microdegree.
+    pub fn from_runs(runs: &[Vec<(f64, f64)>]) -> Self {
+        Self::from_borrowed_runs(&runs.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    }
+
+    /// Same as `from_runs`, for runs that are parts of longer ones.
+    pub fn from_borrowed_runs(runs: &[&[(f64, f64)]]) -> Self {
+        let parts = crate::parallel::in_parallel(runs.len(), |range| Self::encode(&runs[range]));
+        let mut out = Self {
+            runs: vec![0],
+            ..Self::default()
+        };
+        // (grid cell, run id)
+        let mut cell_run: Vec<(u32, u32)> = Vec::new();
+        for (part, part_cells) in parts {
+            let first_run = (out.runs.len() - 1) as u32;
+            let first_delta = (out.deltas.len() / 2) as u32;
+            out.runs
+                .extend(part.runs[1..].iter().map(|end| first_delta + end));
+            out.heads.extend(part.heads);
+            out.deltas.extend(part.deltas);
+            out.bbox.extend(part.bbox);
+            cell_run.extend(part_cells.iter().map(|&(cell, id)| (cell, first_run + id)));
         }
         cell_run.sort_unstable();
         out.grid_offsets = vec![0u32; GRID_CELLS + 1];

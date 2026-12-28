@@ -4,8 +4,9 @@
 //! A long route first runs A* over these ~41k coarse nodes, then the fine A*
 //! is limited to the regions along that coarse path. See the v5 design spec.
 
-use crate::graph::RoutingGraph;
+use crate::graph::{Adjacency, RoutingGraph};
 use crate::h3::haversine_nm;
+use crate::parallel::{in_parallel, Components};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 
@@ -49,62 +50,77 @@ pub(crate) struct CoarseSections {
 }
 
 impl CoarseSections {
-    /// Build from the node ids and the sorted, deduplicated adjacency lists.
-    pub fn build(node_h3: &[u64], adj: &[Vec<u32>]) -> Self {
+    /// Build from the node ids and their neighbors.
+    pub fn build(node_h3: &[u64], adj: &Adjacency) -> Self {
         let n = node_h3.len();
-        let region: Vec<u64> = node_h3.iter().map(|&h| region_of(h)).collect();
 
-        // Pieces: union-find over edges that stay inside one region.
-        let mut uf = crate::graph::UnionFind::new(n);
-        for (u, list) in adj.iter().enumerate() {
-            for &v in list {
-                if v as usize > u && region[v as usize] == region[u] {
-                    uf.union(u as u32, v);
+        // Pieces: nodes connected by edges that stay inside one region.
+        let components = Components::new(n);
+        in_parallel(n, |nodes| {
+            for u in nodes {
+                let region = region_of(node_h3[u]);
+                for &v in adj.of(u) {
+                    if v as usize > u && region_of(node_h3[v as usize]) == region {
+                        components.join(u as u32, v);
+                    }
                 }
             }
-        }
-        // Visiting nodes in id order meets each piece first at its smallest
-        // member, which becomes its rep.
-        let mut pieces: Vec<(u64, u32, u32)> = Vec::new(); // (region, rep, root)
-        let mut seen_root = vec![false; n];
-        for i in 0..n as u32 {
-            let root = uf.find(i);
-            if !seen_root[root as usize] {
-                seen_root[root as usize] = true;
-                pieces.push((region[i as usize], i, root));
-            }
-        }
-        drop(seen_root);
+        });
+        // The label of a piece is its smallest member, which becomes its rep.
+        let labels = components.labels();
+        let mut pieces: Vec<(u64, u32)> = labels
+            .iter()
+            .enumerate()
+            .filter(|&(i, &label)| i == label as usize)
+            .map(|(i, &rep)| (region_of(node_h3[i]), rep))
+            .collect();
         pieces.sort_unstable();
         let nc = pieces.len();
-        // root -> coarse id, reusing one node-sized table.
-        let mut coarse_of = vec![u32::MAX; n];
-        for (c, &(_, _, root)) in pieces.iter().enumerate() {
-            coarse_of[root as usize] = c as u32;
+        let mut coarse_of_rep = vec![0u32; n];
+        for (c, &(_, rep)) in pieces.iter().enumerate() {
+            coarse_of_rep[rep as usize] = c as u32;
         }
-        for i in 0..n as u32 {
-            coarse_of[i as usize] = coarse_of[uf.find(i) as usize];
-        }
-        drop(uf);
-        drop(region);
+        let coarse_of = |node: usize| coarse_of_rep[labels[node] as usize];
+
+        // The edges between pieces.
+        let mut links: Vec<(u32, u32)> = in_parallel(n, |nodes| {
+            let mut links = Vec::new();
+            for u in nodes {
+                let c = coarse_of(u);
+                let others = adj.of(u).iter().map(|&v| coarse_of(v as usize));
+                links.extend(others.filter(|&other| other != c).map(|other| (c, other)));
+            }
+            links.sort_unstable();
+            links.dedup();
+            links
+        })
+        .concat();
+        links.sort_unstable();
+        links.dedup();
+        let offsets = (0..=nc as u32)
+            .map(|c| links.partition_point(|link| link.0 < c) as u32)
+            .collect();
 
         let mut size = vec![0u32; nc];
         let mut acc = vec![[0f64; 3]; nc];
-        let mut out_adj: Vec<Vec<u32>> = vec![Vec::new(); nc];
-        for (u, &h) in node_h3.iter().enumerate() {
-            let c = coarse_of[u] as usize;
+        let directions = in_parallel(n, |nodes| {
+            node_h3[nodes]
+                .iter()
+                .map(|&h| {
+                    let cell = h3o::CellIndex::try_from(h).expect("invalid H3 index");
+                    let (lat, lon) = crate::h3::cell_center(cell);
+                    let (lat, lon) = (lat.to_radians(), lon.to_radians());
+                    [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()]
+                })
+                .collect::<Vec<[f64; 3]>>()
+        });
+        // Added up in node order: another order rounds differently, and the same
+        // input would no longer give the same file.
+        for (u, direction) in directions.iter().flatten().enumerate() {
+            let c = coarse_of(u) as usize;
             size[c] += 1;
-            let cell = h3o::CellIndex::try_from(h).expect("invalid H3 index");
-            let (lat, lon) = crate::h3::cell_center(cell);
-            let (lat, lon) = (lat.to_radians(), lon.to_radians());
-            acc[c][0] += lat.cos() * lon.cos();
-            acc[c][1] += lat.cos() * lon.sin();
-            acc[c][2] += lat.sin();
-            for &v in &adj[u] {
-                let cv = coarse_of[v as usize];
-                if cv as usize != c {
-                    out_adj[c].push(cv);
-                }
+            for (sum, part) in acc[c].iter_mut().zip(direction) {
+                *sum += part;
             }
         }
         let mut pos = Vec::with_capacity(nc * 2);
@@ -114,15 +130,6 @@ impl CoarseSections {
             pos.push((lat * 1e6).round() as i32);
             pos.push((lon * 1e6).round() as i32);
         }
-        let mut offsets = Vec::with_capacity(nc + 1);
-        let mut targets = Vec::new();
-        for list in &mut out_adj {
-            list.sort_unstable();
-            list.dedup();
-            offsets.push(targets.len() as u32);
-            targets.extend_from_slice(list);
-        }
-        offsets.push(targets.len() as u32);
 
         Self {
             region: pieces.iter().map(|p| p.0).collect(),
@@ -130,7 +137,7 @@ impl CoarseSections {
             size,
             pos,
             offsets,
-            targets,
+            targets: links.iter().map(|link| link.1).collect(),
         }
     }
 }
@@ -388,6 +395,34 @@ mod tests {
         // B closed: the only coarse path is gone.
         let closed = Closures::with_closed_regions(Vec::leak(vec![u64::from(pb)]));
         assert!(corridor(&g, ids[0], ids[2], &closed).is_none());
+    }
+
+    #[test]
+    fn coarse_edges_of_many_pieces_match_a_plain_search() {
+        // Seven regions of 49 nodes in many small pieces: each thread sees
+        // parts of the same pieces.
+        let center = LatLng::new(10.0, 10.0).unwrap().to_cell(Resolution::Three);
+        let cells: Vec<u64> = center
+            .grid_disk::<Vec<_>>(1)
+            .into_iter()
+            .flat_map(|region| region.children(Resolution::Five))
+            .map(u64::from)
+            .collect();
+        let edges: Vec<(usize, usize)> = (0..250)
+            .map(|i| (i * 7919 % cells.len(), (i * i * 31 + 5) % cells.len()))
+            .filter(|(a, b)| a != b)
+            .collect();
+        let (g, ids) = build(&cells, &edges);
+        let mut want = vec![std::collections::BTreeSet::new(); g.num_coarse() as usize];
+        for &u in &ids {
+            let piece = coarse_node_of(&g, u).unwrap();
+            let others = g.neighbor_ids(u).map(|v| coarse_node_of(&g, v).unwrap());
+            want[piece as usize].extend(others.filter(|&other| other != piece));
+        }
+        for (piece, want) in want.into_iter().enumerate() {
+            let want: Vec<u32> = want.into_iter().collect();
+            assert_eq!(g.coarse_neighbors(piece as u32), want, "piece {piece}");
+        }
     }
 
     #[test]
