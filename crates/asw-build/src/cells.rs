@@ -106,7 +106,7 @@ pub fn generate_cells(
             .par_iter()
             .map(|&cell| {
                 pb.inc(1);
-                let is_far = cell_min_coast_dist(cell, coastline, threshold) > threshold;
+                let is_far = !near_coast(cell, coastline, threshold);
                 let keep = if is_far {
                     // Far from coast — only keep if no land intersects this cell
                     let poly = cell_polygon(cell);
@@ -468,16 +468,11 @@ fn cell_radius_deg(cell: CellIndex) -> f64 {
     }
 }
 
-/// Minimum distance (degrees) from any point of a cell (center + 6 vertices) to the coastline.
-fn cell_min_coast_dist(cell: CellIndex, coastline: &CoastlineIndex<'_>, threshold_deg: f64) -> f64 {
-    let search_radius = threshold_deg + cell_radius_deg(cell);
-    let (lat, lon) = cell_center(cell);
-    let center_dist = coastline.min_distance_deg(lon, lat, search_radius);
-    cell_boundary(cell)
-        .into_iter()
-        .fold(center_dist, |best, (vlat, vlon)| {
-            best.min(coastline.min_distance_deg(vlon, vlat, search_radius))
-        })
+/// Is the center or a vertex of the cell within `threshold_deg` of the coastline?
+fn near_coast(cell: CellIndex, coastline: &CoastlineIndex<'_>, threshold_deg: f64) -> bool {
+    std::iter::once(cell_center(cell))
+        .chain(cell_boundary(cell))
+        .any(|(lat, lon)| coastline.within_deg(lon, lat, threshold_deg))
 }
 
 pub(crate) fn make_progress(len: usize, label: &str) -> ProgressBar {

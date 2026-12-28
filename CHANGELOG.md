@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The graph build is much faster and gives the same graph. It keeps the edges of each land polygon in small groups, so a cell is tested only against the edges near it, and in passage zones it drops cells deep inland before it splits them. On an 8-core desktop the Corinth Canal region takes 6 s instead of 36 s, the west end of the Kiel Canal 7 s instead of 438 s.
 - The mobile `Graph.route` rounds `distance_nm` to 0.1 nm, the same as the HTTP `/route` response. Before, it returned the full value, although the two results are meant to be the same.
+- The coast checks in the build skip coastline that is too far away to matter. Shore distances start with the nearest piece of coastline, and the check for cells near the coast stops at the first one it finds. The graph is the same.
 - Routes with a shore buffer are found faster. The clearance check in smoothing now skips coastline segments that are farther from the leg than the nearest one found so far. On the planet graph with a 1 nm buffer the bench routes take 1 to 38 % less time (English Channel 2.3 ms to 1.7 ms, Dardanelles 20.8 ms to 15.6 ms, Rotterdam-Singapore 551 ms to 520 ms). All 23 bench routes are the same as before, with and without a buffer.
 
 ### Fixed
