@@ -9,13 +9,18 @@ use crate::shapefile::Bbox;
 
 /// Run the full build pipeline.
 pub fn run(shp_path: &Path, bbox: Option<Bbox>, output_path: &Path) -> Result<()> {
-    // Step 1: Load land polygons
-    let mut land = crate::shapefile::load_land_polygons(shp_path)?;
+    // Step 1: Load land polygons and extract canal water, side by side. A path
+    // without land files fails before any canal water is downloaded.
+    let shp_files = crate::shapefile::find_shp_files(shp_path)?;
+    let work_dir = output_path.parent().unwrap_or(Path::new("."));
+    let (land, canal_water) = rayon::join(
+        || crate::shapefile::load_land_polygons(&shp_files),
+        || crate::canal_water::extract_canal_water(PASSAGES, bbox, work_dir),
+    );
+    let (mut land, canal_water) = (land?, canal_water?);
     info!("Land index: {} polygons", land.polygon_count());
 
-    // Step 1b: Extract canal water and subtract from land
-    let work_dir = output_path.parent().unwrap_or(Path::new("."));
-    let canal_water = crate::canal_water::extract_canal_water(PASSAGES, bbox, work_dir)?;
+    // Step 1b: Subtract canal water from land
     if !canal_water.is_empty() {
         info!(
             "Subtracting {} canal water polygons from land...",
@@ -30,8 +35,7 @@ pub fn run(shp_path: &Path, bbox: Option<Bbox>, output_path: &Path) -> Result<()
 
     // Step 2: Extract coastline from post-subtraction land (includes canal waterway boundaries)
     info!("Extracting coastline segments...");
-    let land_polygons = land.polygons();
-    let mut coastline_runs = crate::coastline::extract_coastline(&land_polygons);
+    let mut coastline_runs = crate::coastline::extract_coastline(&land.polygons());
     let full_sections = asw_core::coast::CoastlineSections::from_runs(&coastline_runs);
     let coastline_index = full_sections.index();
     info!("Coastline: {} runs", coastline_index.run_count());
