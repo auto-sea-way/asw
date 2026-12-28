@@ -1,168 +1,126 @@
-use anyhow::Result;
+use crate::cells::graph_order;
 use asw_core::coast::CoastlineIndex;
-use asw_core::h3::{cell_center, neighbors};
-use asw_core::{H3_RES_BASE, H3_RES_LEAF};
+use asw_core::graph::SHORE_DIST_UNIT_NM;
+use asw_core::h3::{cell_center, haversine_nm, neighbors};
 use h3o::{CellIndex, Resolution};
 use rayon::prelude::*;
-use std::collections::HashMap;
 use tracing::info;
 
 /// An edge: (source_node_id, target_node_id). Length is recomputed at query time.
 pub type Edge = (u32, u32);
 
-/// Build all edges: same-resolution + cross-resolution, with land-crossing removal.
+/// Cells handled between two updates of the progress bar.
+const CHUNK: usize = 4096;
+
+/// How many times its own length an edge must be away from the shore to skip
+/// the land test. Covers the difference between the flat shore distance and
+/// the length on the sphere.
+const SHORE_MARGIN: f64 = 1.5;
+
+/// Build all edges: same-resolution + cross-resolution, without the ones that
+/// cross land. `cells` is in ascending H3 order, a node id is a position in it,
+/// and `shore_dist` holds the quantized shore distance per node.
 pub fn build_edges(
-    cells: &HashMap<CellIndex, u32>,
+    cells: &[CellIndex],
+    shore_dist: &[u8],
     coastline: &CoastlineIndex<'_>,
-) -> Result<Vec<Edge>> {
-    let cell_list: Vec<(CellIndex, u32)> = cells.iter().map(|(&c, &id)| (c, id)).collect();
+) -> Vec<Edge> {
+    let centers: Vec<(f64, f64)> = cells.par_iter().map(|&c| cell_center(c)).collect();
 
-    // Step 1: Same-resolution edges (parallel)
+    // The segment between the two cell centres must not cross the coastline.
+    // This is the same test the router applies when it smooths a path, so a
+    // graph edge is never reported as a land leg. An edge that is shorter than
+    // the distance to the shore cannot reach it.
+    let on_water = |a: u32, b: u32| {
+        let ((lat1, lon1), (lat2, lon2)) = (centers[a as usize], centers[b as usize]);
+        let shore_nm = shore_dist[a as usize] as f64 * SHORE_DIST_UNIT_NM;
+        shore_nm > SHORE_MARGIN * haversine_nm(lat1, lon1, lat2, lon2)
+            || !coastline.crosses_land(lon1, lat1, lon2, lat2)
+    };
+
+    // Step 1: Same-resolution edges, each found from its lower cell
     info!("Building same-resolution edges...");
-    let pb = crate::cells::make_progress(cell_list.len(), "same-res edges");
-
-    let same_res_edges: Vec<Edge> = cell_list
-        .par_iter()
-        .flat_map(|&(cell, src_id)| {
-            pb.inc(1);
-            let cell_res = cell.resolution();
-            let mut edges = Vec::new();
-
-            for neighbor in neighbors(cell) {
-                if neighbor.resolution() == cell_res {
-                    if let Some(&dst_id) = cells.get(&neighbor) {
-                        if src_id < dst_id {
-                            edges.push((src_id, dst_id));
-                        }
-                    }
-                }
-            }
-            edges
-        })
-        .collect();
-    pb.finish_and_clear();
-    info!("{} same-resolution edges", same_res_edges.len());
-
-    // Step 2: Cross-resolution edges for each adjacent pair: (fine, coarse)
-    // Derive max resolution from actual cells (may exceed H3_RES_LEAF due to corridor cells)
-    let max_res = cell_list
-        .iter()
-        .map(|(c, _)| u8::from(c.resolution()))
-        .max()
-        .unwrap_or(H3_RES_LEAF);
-    let cross_res_pairs: Vec<(u8, u8)> = (H3_RES_BASE..max_res)
-        .rev()
-        .map(|coarse| (coarse + 1, coarse))
-        .collect();
-
-    let mut all_cross_edges: Vec<Edge> = Vec::new();
-
-    for (fine_res, coarse_res) in &cross_res_pairs {
-        let coarse_resolution =
-            Resolution::try_from(*coarse_res).expect("invalid coarse resolution");
-        let fine_resolution = Resolution::try_from(*fine_res).expect("invalid fine resolution");
-
-        let fine_cells: Vec<(CellIndex, u32)> = cell_list
-            .iter()
-            .filter(|(c, _)| c.resolution() == fine_resolution)
-            .copied()
-            .collect();
-
-        if fine_cells.is_empty() {
-            continue;
-        }
-
-        info!(
-            "Building cross-resolution edges: res-{} ↔ res-{}...",
-            fine_res, coarse_res
-        );
-        let pb = crate::cells::make_progress(
-            fine_cells.len(),
-            &format!("cross-res {}-{}", fine_res, coarse_res),
-        );
-
-        let cross_edges: Vec<Edge> = fine_cells
-            .par_iter()
-            .flat_map(|&(cell, src_id)| {
-                pb.inc(1);
-                let mut edges = Vec::new();
-
-                if let Some(parent_cell) = cell.parent(coarse_resolution) {
-                    // Connect to the parent itself and its neighbors, where
-                    // they exist in our set at coarse resolution.
-                    for target in neighbors(parent_cell)
-                        .into_iter()
-                        .chain(std::iter::once(parent_cell))
-                    {
-                        if let Some(&dst_id) = cells.get(&target) {
-                            if target.resolution() == coarse_resolution {
-                                let (a, b) = if src_id < dst_id {
-                                    (src_id, dst_id)
-                                } else {
-                                    (dst_id, src_id)
-                                };
-                                edges.push((a, b));
-                            }
-                        }
-                    }
-                }
-                edges
+    let pb = crate::cells::make_progress(cells.len(), "same-res edges");
+    let mut edges: Vec<Edge> = cells
+        .par_chunks(CHUNK)
+        .enumerate()
+        .flat_map_iter(|(chunk, part)| {
+            pb.inc(part.len() as u64);
+            part.iter().enumerate().flat_map(move |(i, &cell)| {
+                let id = chunk * CHUNK + i;
+                neighbors(cell)
+                    .into_iter()
+                    .filter(move |&n| graph_order(n) > graph_order(cell))
+                    .filter_map(move |n| Some((id as u32, find_near(cells, n, id)?)))
             })
-            .collect();
-        pb.finish_and_clear();
-        info!(
-            "{} cross-resolution edges (res-{} ↔ res-{})",
-            cross_edges.len(),
-            fine_res,
-            coarse_res
-        );
-
-        all_cross_edges.extend(cross_edges);
-    }
-
-    // Combine and deduplicate
-    let mut all_edges = same_res_edges;
-    all_edges.extend(all_cross_edges);
-
-    all_edges.sort_unstable_by_key(|e| (e.0, e.1));
-    all_edges.dedup_by_key(|e| (e.0, e.1));
-    info!("{} edges after deduplication", all_edges.len());
-
-    // Step 3: Land crossing removal (parallel). The segment between the two
-    // cell centres must not cross the coastline. This is the same test the
-    // router applies when it smooths a path, so a graph edge is never
-    // reported as a land leg.
-    info!("Removing land-crossing edges...");
-    let total = all_edges.len();
-    let pb = crate::cells::make_progress(total, "land check");
-
-    let node_positions: HashMap<u32, (f64, f64)> = cells
-        .iter()
-        .map(|(&cell, &id)| {
-            let (lat, lon) = cell_center(cell);
-            (id, (lat, lon))
         })
-        .collect();
-
-    let valid_edges: Vec<Edge> = all_edges
-        .par_iter()
-        .filter_map(|&(src, dst)| {
-            pb.inc(1);
-            let (lat1, lon1) = node_positions[&src];
-            let (lat2, lon2) = node_positions[&dst];
-            (!coastline.crosses_land(lon1, lat1, lon2, lat2)).then_some((src, dst))
-        })
+        .filter(|&(a, b)| on_water(a, b))
         .collect();
     pb.finish_and_clear();
+    info!("{} same-resolution edges", edges.len());
 
-    let removed = total - valid_edges.len();
-    info!(
-        "{} valid edges ({} removed as land-crossing)",
-        valid_edges.len(),
-        removed
-    );
+    // Step 2: Cross-resolution edges: a cell connects to its parent and the
+    // parent's neighbors, where they exist. Siblings are next to each other.
+    info!("Building cross-resolution edges...");
+    let pb = crate::cells::make_progress(cells.len(), "cross-res edges");
+    let cross_edges: Vec<Edge> = cells
+        .par_chunk_by(|&a, &b| parent(a) == parent(b))
+        .flat_map_iter(|siblings| {
+            pb.inc(siblings.len() as u64);
+            let coarse: Vec<u32> = parent(siblings[0])
+                .map(|p| {
+                    let near = position(cells, p);
+                    neighbors(p)
+                        .into_iter()
+                        .chain(std::iter::once(p))
+                        .filter_map(|c| find_near(cells, c, near))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let first = position(cells, siblings[0]) as u32;
+            coarse
+                .into_iter()
+                .flat_map(move |c| (0..siblings.len() as u32).map(move |i| (c, first + i)))
+        })
+        .filter(|&(a, b)| on_water(b, a))
+        .collect();
+    pb.finish_and_clear();
+    info!("{} cross-resolution edges", cross_edges.len());
 
-    Ok(valid_edges)
+    edges.extend(cross_edges);
+    edges
+}
+
+fn parent(cell: CellIndex) -> Option<CellIndex> {
+    let coarser = u8::from(cell.resolution()).checked_sub(1)?;
+    cell.parent(Resolution::try_from(coarser).ok()?)
+}
+
+/// Position of the first cell that is not below `cell`.
+fn position(cells: &[CellIndex], cell: CellIndex) -> usize {
+    cells.partition_point(|&c| graph_order(c) < graph_order(cell))
+}
+
+/// Position of `cell` in the sorted `cells`, searched outwards from `near`:
+/// cells of one resolution that are close together on the map are mostly close
+/// together in H3 order.
+fn find_near(cells: &[CellIndex], cell: CellIndex, near: usize) -> Option<u32> {
+    let below = |i: usize| graph_order(cells[i]) < graph_order(cell);
+    let (mut lo, mut hi) = (near, near);
+    let mut step = 1;
+    while lo > 0 && !below(lo - 1) {
+        hi = lo;
+        lo = lo.saturating_sub(step);
+        step *= 2;
+    }
+    while hi < cells.len() && below(hi) {
+        lo = hi;
+        hi = (hi + step).min(cells.len());
+        step *= 2;
+    }
+    let end = (hi + 1).min(cells.len());
+    let found = lo + position(&cells[lo..end], cell);
+    (cells.get(found) == Some(&cell)).then_some(found as u32)
 }
 
 #[cfg(test)]
@@ -176,7 +134,8 @@ mod tests {
             .unwrap()
             .to_cell(Resolution::Ten);
         let b = neighbors(a)[0];
-        let cells = HashMap::from([(a, 0), (b, 1)]);
+        let mut cells = [a, b];
+        cells.sort_unstable_by_key(|&c| u64::from(c));
         let ((alat, alon), (blat, blon)) = (cell_center(a), cell_center(b));
         // A wall through the midpoint, at right angles to the edge.
         let (mlat, mlon) = ((alat + blat) / 2.0, (alon + blon) / 2.0);
@@ -185,8 +144,42 @@ mod tests {
         let far = vec![(29.0, 37.0), (29.1, 37.0)];
 
         let open = CoastlineSections::from_runs(&[far]);
-        assert_eq!(build_edges(&cells, &open.index()).unwrap().len(), 1);
+        assert_eq!(build_edges(&cells, &[0, 0], &open.index()).len(), 1);
         let walled = CoastlineSections::from_runs(&[wall]);
-        assert!(build_edges(&cells, &walled.index()).unwrap().is_empty());
+        assert!(build_edges(&cells, &[0, 0], &walled.index()).is_empty());
+    }
+
+    #[test]
+    fn edges_far_from_the_shore_need_no_land_test() {
+        let (cells, coast) = crate::shore::tests::ragged_coast();
+        let coast = coast.index();
+        let shore_dist = crate::shore::compute_shore_distances(&cells, &coast);
+        // With the shore at distance 0 every edge gets the land test.
+        let tested = build_edges(&cells, &vec![0; cells.len()], &coast);
+        assert_eq!(build_edges(&cells, &shore_dist, &coast), tested);
+        let empty = CoastlineSections::from_runs(&[]);
+        let all = build_edges(&cells, &shore_dist, &empty.index());
+        assert!(tested.len() < all.len(), "the coast must cut some edges");
+    }
+
+    #[test]
+    fn find_near_agrees_with_a_binary_search_from_everywhere() {
+        let origin = h3o::LatLng::new(36.5, 28.0)
+            .unwrap()
+            .to_cell(Resolution::Seven);
+        let mut all: Vec<CellIndex> = [Resolution::Eight, Resolution::Nine]
+            .into_iter()
+            .flat_map(|r| origin.children(r))
+            .collect();
+        all.sort_unstable_by_key(|&c| u64::from(c));
+        // Every other cell, so half of the searches find nothing.
+        let cells: Vec<CellIndex> = all.iter().copied().step_by(2).collect();
+        for &cell in &all {
+            let want = cells.iter().position(|&c| c == cell).map(|i| i as u32);
+            for near in 0..=cells.len() {
+                assert_eq!(find_near(&cells, cell, near), want, "{cell} from {near}");
+            }
+        }
+        assert_eq!(find_near(&[], origin, 0), None);
     }
 }

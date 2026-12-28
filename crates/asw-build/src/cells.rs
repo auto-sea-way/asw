@@ -15,6 +15,12 @@ use tracing::info;
 
 use crate::shapefile::Bbox;
 
+/// The order of cells in the graph file is that of the plain number.
+/// `CellIndex` itself compares differently: a cell comes next to its ancestors.
+pub(crate) fn graph_order(cell: CellIndex) -> u64 {
+    u64::from(cell)
+}
+
 /// Check if a cell's center falls within any passage corridor bbox.
 fn in_passage_corridor(cell: CellIndex, corridors: &[Bbox]) -> bool {
     if corridors.is_empty() {
@@ -42,13 +48,14 @@ fn in_passage_corridor(cell: CellIndex, corridors: &[Bbox]) -> bool {
 /// cascade, allowing narrow waterways (e.g. 25m-wide Corinth Canal) to survive
 /// until resolutions where they become visible.
 ///
-/// Returns a map of `CellIndex` to sequential `node_id` (starting from 0).
+/// Returns the cells in ascending H3 order, each once. A cell's position in the
+/// list is its node id.
 pub fn generate_cells(
     land: &LandIndex,
     coastline: &CoastlineIndex<'_>,
     bbox: Option<Bbox>,
     passages: &[Passage],
-) -> Result<HashMap<CellIndex, u32>> {
+) -> Result<Vec<CellIndex>> {
     let base_res = Resolution::try_from(H3_RES_BASE).expect("invalid base resolution");
 
     // Step 1: Generate base (res-3) covering cells
@@ -68,7 +75,7 @@ pub fn generate_cells(
         .par_iter()
         .filter_map(|&cell| {
             pb.inc(1);
-            if !land.contains_polygon(&cell_polygon(cell)) {
+            if !land.holds_cell(cell) {
                 Some(cell)
             } else {
                 None
@@ -83,14 +90,21 @@ pub fn generate_cells(
     );
 
     // Collect passage corridors for cascade-level protection.
-    // Cells inside passage corridors must not be eliminated by contains_polygon
+    // Cells inside passage corridors must not be eliminated as all land
     // during the cascade, because narrow waterways (e.g. 25m-wide Corinth Canal)
     // are smaller than intermediate H3 cells — the canal only becomes visible
     // at very high resolutions (res-12 to res-14), so ancestors must survive until then.
     let passage_corridors: Vec<Bbox> = passages.iter().map(|p| p.corridor).collect();
 
+    let zone_lookup = build_zone_lookup(passages, bbox)?;
+    let zone_res = Resolution::try_from(ZONE_RESOLUTION).expect("invalid zone resolution");
+    let in_zone = |cell: CellIndex| {
+        cell.parent(zone_res)
+            .is_some_and(|ancestor| zone_lookup.contains_key(&ancestor))
+    };
+
     // Step 3: Cascade — for each tier, classify keep/refine, then expand refinements
-    let mut cell_map = HashMap::new();
+    let mut cells: Vec<CellIndex> = Vec::new();
     let mut tier_counts: Vec<(u8, usize)> = Vec::new();
 
     for &(res, threshold) in CASCADE {
@@ -109,8 +123,7 @@ pub fn generate_cells(
                 let is_far = !near_coast(cell, coastline, threshold);
                 let keep = if is_far {
                     // Far from coast — only keep if no land intersects this cell
-                    let poly = cell_polygon(cell);
-                    !land.intersects_polygon(&poly)
+                    !land.touches_cell(cell)
                 } else {
                     false // Near coast — always refine for higher resolution
                 };
@@ -126,15 +139,12 @@ pub fn generate_cells(
             next_res
         );
 
-        // Kept cells are confirmed pure water — add directly to cell_map
-        let before = cell_map.len();
-        for cell in keep {
-            insert_cell(&mut cell_map, cell);
-        }
-        tier_counts.push((res, cell_map.len() - before));
+        // Kept cells are confirmed pure water
+        tier_counts.push((res, keep.len()));
+        cells.extend(keep);
 
         // Refine to next-resolution children with hierarchical elimination.
-        // NOTE: we skip the contains_polygon parent shortcut — H3 children can
+        // NOTE: an all-land parent is not a shortcut — H3 children can
         // protrude beyond parent boundary, so an all-land parent may still have
         // children that reach land. Each child is tested individually instead.
         let pb = make_progress(refine.len(), &format!("refining to res-{}", next_res));
@@ -143,15 +153,21 @@ pub fn generate_cells(
             .par_iter()
             .flat_map(|&parent_cell| {
                 pb.inc(1);
-                let parent_poly = cell_polygon(parent_cell);
-                if !land.intersects_polygon(&parent_poly) {
+                if !land.touches_cell(parent_cell) {
                     return parent_cell.children(next_resolution).collect();
+                }
+                // Outside the passage zones the leaf cells are final: only pure
+                // water stays.
+                if next_res == H3_RES_LEAF && !in_zone(parent_cell) {
+                    return parent_cell
+                        .children(next_resolution)
+                        .filter(|&child| !land.touches_cell(child))
+                        .collect();
                 }
                 parent_cell
                     .children(next_resolution)
                     .filter(|&child| {
-                        !land.contains_polygon(&cell_polygon(child))
-                            || in_passage_corridor(child, corridors)
+                        !land.holds_cell(child) || in_passage_corridor(child, corridors)
                     })
                     .collect::<Vec<_>>()
             })
@@ -164,40 +180,21 @@ pub fn generate_cells(
         );
     }
 
-    // Step 4: Split leaf candidates into normal vs zone candidates
-    let zone_lookup = build_zone_lookup(passages, bbox)?;
-    let (zone_candidates, normal_candidates) = split_zone_candidates(current_water, &zone_lookup);
+    // Step 4: Split leaf cells into normal vs zone candidates
+    let (zone_candidates, normal_leaves) = split_zone_candidates(current_water, &zone_lookup);
 
     if !zone_candidates.is_empty() {
         info!(
             "{} res-{} cells in passage zones, {} normal",
             zone_candidates.len(),
             H3_RES_LEAF,
-            normal_candidates.len()
+            normal_leaves.len()
         );
     }
 
-    // Step 4a: Normal leaf cells — group by parent for hierarchical elimination
-    let leaf_res_minus_1 = Resolution::try_from(H3_RES_LEAF - 1).expect("invalid resolution");
-    let normal_count = normal_candidates.len();
-    let pb = make_progress(
-        normal_count,
-        &format!("filtering res-{} leaf cells", H3_RES_LEAF),
-    );
-    let (pure_leaves, _) = classify_by_parent(normal_candidates, leaf_res_minus_1, land, &pb);
-    pb.finish_and_clear();
-    info!(
-        "{} res-{} pure water leaf cells (from {} candidates)",
-        pure_leaves.len(),
-        H3_RES_LEAF,
-        normal_count
-    );
-
-    let before = cell_map.len();
-    for cell in pure_leaves {
-        insert_cell(&mut cell_map, cell);
-    }
-    tier_counts.push((H3_RES_LEAF, cell_map.len() - before));
+    // Step 4a: Normal leaf cells are pure water already
+    tier_counts.push((H3_RES_LEAF, normal_leaves.len()));
+    cells.extend(normal_leaves);
 
     // Step 4b: Zone cascade extension — refine zone candidates beyond leaf resolution
     if !zone_candidates.is_empty() {
@@ -217,20 +214,18 @@ pub fn generate_cells(
                 leaf_res
             );
 
-            // Same parent-grouping strategy as the normal leaf filter, but
-            // land-intersecting cells are refined further instead of dropped:
+            // Land-intersecting cells are refined further instead of dropped:
             // in passage zones, narrow waterways are smaller than cells at this
             // resolution and only become visible at res-12 to res-14.
             let pb = make_progress(current.len(), &format!("zone filter res-{}", H3_RES_LEAF));
+            let leaf_res_minus_1 =
+                Resolution::try_from(H3_RES_LEAF - 1).expect("invalid resolution");
             let (pure, straddle) = classify_by_parent(current, leaf_res_minus_1, land, &pb);
             pb.finish_and_clear();
 
             // Add pure water cells at leaf resolution
-            let before = cell_map.len();
-            for cell in &pure {
-                insert_cell(&mut cell_map, *cell);
-            }
-            let added_at_9 = cell_map.len() - before;
+            let added_at_9 = pure.len();
+            cells.extend(pure);
             if added_at_9 > 0 {
                 info!(
                     "{} zone cells kept at res-{} (pure water)",
@@ -272,11 +267,8 @@ pub fn generate_cells(
                     let (pure, straddle) = classify(&expanded, land, &pb);
                     pb.finish_and_clear();
 
-                    let before = cell_map.len();
-                    for cell in &pure {
-                        insert_cell(&mut cell_map, *cell);
-                    }
-                    let added = cell_map.len() - before;
+                    let added = pure.len();
+                    cells.extend(pure);
                     if added > 0 {
                         tier_counts.push((next_res, added));
                         info!("{} zone cells kept at res-{}", added, next_res);
@@ -297,11 +289,8 @@ pub fn generate_cells(
                     let (pure, _) = classify(&expanded, land, &pb);
                     pb.finish_and_clear();
 
-                    let before = cell_map.len();
-                    for cell in &pure {
-                        insert_cell(&mut cell_map, *cell);
-                    }
-                    let added = cell_map.len() - before;
+                    let added = pure.len();
+                    cells.extend(pure);
                     tier_counts.push((next_res, added));
                     info!(
                         "{} zone cells at res-{} from {} candidates",
@@ -320,9 +309,11 @@ pub fn generate_cells(
         .map(|(res, count)| format!("{} at res-{}", count, res))
         .collect();
 
-    info!("Total: {} nodes ({})", cell_map.len(), summary.join(", "));
+    cells.par_sort_unstable_by_key(|&c| graph_order(c));
+    cells.dedup();
+    info!("Total: {} nodes ({})", cells.len(), summary.join(", "));
 
-    Ok(cell_map)
+    Ok(cells)
 }
 
 /// Split water-cell candidates into zone candidates (paired with their target
@@ -384,12 +375,6 @@ fn build_zone_lookup(passages: &[Passage], bbox: Option<Bbox>) -> Result<HashMap
     Ok(lookup)
 }
 
-/// Insert a cell into the map, assigning the next available node ID.
-fn insert_cell(cell_map: &mut HashMap<CellIndex, u32>, cell: CellIndex) {
-    let id = cell_map.len() as u32;
-    cell_map.entry(cell).or_insert(id);
-}
-
 fn split(cell: CellIndex, pure: bool) -> Either<CellIndex, CellIndex> {
     if pure {
         Either::Left(cell)
@@ -408,7 +393,7 @@ fn classify(
         .par_iter()
         .map(|&cell| {
             pb.inc(1);
-            (cell, !land.intersects_polygon(&cell_polygon(cell)))
+            (cell, !land.touches_cell(cell))
         })
         .partition_map(|(cell, pure)| split(cell, pure))
 }
@@ -416,30 +401,21 @@ fn classify(
 /// Same as `classify`, grouped by `parent_res` ancestor so an all-water parent
 /// settles its children with one test. Children are still tested individually
 /// when the parent touches land (H3 children can protrude beyond the parent).
+/// The cascade puts the children of one parent next to each other.
 fn classify_by_parent(
     cells: Vec<CellIndex>,
     parent_res: Resolution,
     land: &LandIndex,
     pb: &ProgressBar,
 ) -> (Vec<CellIndex>, Vec<CellIndex>) {
-    let mut by_parent: HashMap<CellIndex, Vec<CellIndex>> = HashMap::with_capacity(cells.len() / 7);
-    for cell in cells {
-        let parent = cell.parent(parent_res).expect("parent");
-        by_parent.entry(parent).or_default().push(cell);
-    }
-    by_parent
-        .into_par_iter()
-        .flat_map(|(parent, kids)| {
-            if !land.intersects_polygon(&cell_polygon(parent)) {
-                pb.inc(kids.len() as u64);
-                return kids.into_iter().map(|c| (c, true)).collect::<Vec<_>>();
-            }
-            kids.into_iter()
-                .map(|c| {
-                    pb.inc(1);
-                    (c, !land.intersects_polygon(&cell_polygon(c)))
-                })
-                .collect()
+    cells
+        .par_chunk_by(|a, b| a.parent(parent_res) == b.parent(parent_res))
+        .flat_map_iter(|kids| {
+            pb.inc(kids.len() as u64);
+            let parent = kids[0].parent(parent_res).expect("parent");
+            let water = !land.touches_cell(parent);
+            kids.iter()
+                .map(move |&c| (c, water || !land.touches_cell(c)))
         })
         .partition_map(|(cell, pure)| split(cell, pure))
 }
@@ -470,9 +446,8 @@ fn cell_radius_deg(cell: CellIndex) -> f64 {
 
 /// Is the center or a vertex of the cell within `threshold_deg` of the coastline?
 fn near_coast(cell: CellIndex, coastline: &CoastlineIndex<'_>, threshold_deg: f64) -> bool {
-    std::iter::once(cell_center(cell))
-        .chain(cell_boundary(cell))
-        .any(|(lat, lon)| coastline.within_deg(lon, lat, threshold_deg))
+    let near = |(lat, lon)| coastline.within_deg(lon, lat, threshold_deg);
+    near(cell_center(cell)) || cell_boundary(cell).into_iter().any(near)
 }
 
 pub(crate) fn make_progress(len: usize, label: &str) -> ProgressBar {
@@ -623,16 +598,17 @@ mod tests {
         };
 
         let cells = generate_cells(&land, &coast.index(), Some(canal), &[passage]).unwrap();
+        assert!(cells.windows(2).all(|w| u64::from(w[0]) < u64::from(w[1])));
         let fits: Vec<CellIndex> = generate_covering_cells(Some(canal), Resolution::Twelve)
             .unwrap()
             .into_iter()
-            .filter(|&c| !land.intersects_polygon(&cell_polygon(c)))
+            .filter(|&c| !land.touches_cell(c))
             .collect();
         assert!(fits.len() > 50, "{} cells fit", fits.len());
         for c in fits {
             let kept = (9..=12).any(|r| {
                 let ancestor = c.parent(Resolution::try_from(r).unwrap()).unwrap();
-                cells.contains_key(&ancestor)
+                cells.contains(&ancestor)
             });
             assert!(kept, "{c} is missing");
         }
