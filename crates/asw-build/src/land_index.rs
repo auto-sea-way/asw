@@ -2,10 +2,12 @@
 
 use geo::algorithm::bool_ops::{BooleanOps, FillRule};
 use geo::algorithm::orient::{Direction, Orient};
-use geo::{BoundingRect, Contains, Coord, Intersects, LineString, MultiPolygon, Polygon};
+use geo::{BoundingRect, Coord, LineString, MultiPolygon, Polygon};
 use rayon::prelude::*;
 use rstar::{Envelope, RTree, RTreeObject, AABB};
 use tracing::info;
+
+use crate::land_edges::LandEdges;
 
 /// Rect→AABB-corners adapter over geo's `BoundingRect`.
 fn corners<G: BoundingRect<f64, Output = Option<geo::Rect<f64>>>>(g: &G) -> ([f64; 2], [f64; 2]) {
@@ -13,18 +15,33 @@ fn corners<G: BoundingRect<f64, Output = Option<geo::Rect<f64>>>>(g: &G) -> ([f6
     ([r.min().x, r.min().y], [r.max().x, r.max().y])
 }
 
-/// A land polygon stored in the R-tree with its bounding envelope.
+/// A land polygon stored in the R-tree with its bounding envelope and the
+/// index over its edges.
 #[derive(Clone, Debug)]
 pub struct LandPolygon {
     pub polygon: Polygon<f64>,
     envelope: AABB<[f64; 2]>,
+    edges: LandEdges,
 }
 
 impl LandPolygon {
     pub fn new(polygon: Polygon<f64>) -> Self {
         let (min, max) = corners(&polygon);
         let envelope = AABB::from_corners(min, max);
-        Self { polygon, envelope }
+        let edges = LandEdges::new(&polygon);
+        Self {
+            polygon,
+            envelope,
+            edges,
+        }
+    }
+
+    fn intersects(&self, cell: &Polygon<f64>) -> bool {
+        self.edges.intersects(&self.polygon, cell)
+    }
+
+    fn contains(&self, cell: &Polygon<f64>) -> bool {
+        self.edges.contains(&self.polygon, cell)
     }
 }
 
@@ -69,7 +86,7 @@ impl LandIndex {
         let (min, max) = corners(poly);
         let envelope = AABB::from_corners(min, max);
         for lp in self.tree.locate_in_envelope_intersecting(envelope) {
-            if lp.polygon.intersects(poly) {
+            if lp.intersects(poly) {
                 return true;
             }
         }
@@ -93,7 +110,7 @@ impl LandIndex {
         let (min, max) = corners(poly);
         let envelope = AABB::from_corners(min, max);
         for lp in self.tree.locate_in_envelope_intersecting(envelope) {
-            if lp.polygon.contains(poly) {
+            if lp.contains(poly) {
                 return true;
             }
         }
