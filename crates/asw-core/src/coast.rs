@@ -11,6 +11,9 @@ pub const GRID_COLS: usize = 3600;
 pub const GRID_ROWS: usize = 1800;
 pub const GRID_CELLS: usize = GRID_COLS * GRID_ROWS;
 const MICRO: f64 = 1e6;
+/// More than the rounding error of a distance in nm. A box is skipped only
+/// when it is farther away than this, so a skip never changes a result.
+const ROUNDING_NM: f64 = 1e-9;
 
 fn micro(deg: f64) -> i32 {
     (deg * MICRO).round() as i32
@@ -241,7 +244,10 @@ impl<'a> CoastlineIndex<'a> {
             lat1.max(lat2),
         )
         .into_iter()
-        .any(|run| self.lines(run).any(|l| line.intersects(&l)))
+        .any(|run| {
+            self.lines(run)
+                .any(|l| boxes_overlap(&line, &l) && line.intersects(&l))
+        })
     }
 
     /// Number of coastline edges the segment P->T crosses, half-open so a
@@ -295,27 +301,37 @@ impl<'a> CoastlineIndex<'a> {
         n
     }
 
-    /// Minimum distance in degrees within `radius_deg`, `f64::MAX` if none.
-    pub fn min_distance_deg(&self, lon: f64, lat: f64, radius_deg: f64) -> f64 {
-        with_wrap_retry(lon, lon, radius_deg, |shift| {
-            self.min_distance_deg_planar(lon + shift, lat, radius_deg)
-        })
+    /// Is any coastline within `radius_deg` degrees of the point? Shifts the
+    /// point across the antimeridian like `with_wrap_retry`, but stops at the
+    /// first coastline found.
+    pub fn within_deg(&self, lon: f64, lat: f64, radius_deg: f64) -> bool {
+        self.within_deg_planar(lon, lat, radius_deg)
+            || (lon + radius_deg > 180.0 && self.within_deg_planar(lon - 360.0, lat, radius_deg))
+            || (lon - radius_deg < -180.0 && self.within_deg_planar(lon + 360.0, lat, radius_deg))
     }
 
-    fn min_distance_deg_planar(&self, lon: f64, lat: f64, radius_deg: f64) -> f64 {
+    fn within_deg_planar(&self, lon: f64, lat: f64, radius_deg: f64) -> bool {
         let pt = Coord { x: lon, y: lat };
-        let mut best = f64::MAX;
-        for run in self.candidates(
-            lon - radius_deg,
-            lat - radius_deg,
-            lon + radius_deg,
-            lat + radius_deg,
-        ) {
-            for l in self.lines(run) {
-                best = best.min(point_to_segment_dist(pt, l.start, l.end));
-            }
-        }
-        best
+        // The stored boxes are rounded to a microdegree.
+        let reach = radius_deg + 2.0 / MICRO;
+        let near = Line::new(
+            Coord {
+                x: lon - reach,
+                y: lat - reach,
+            },
+            Coord {
+                x: lon + reach,
+                y: lat + reach,
+            },
+        );
+        self.candidates(near.start.x, near.start.y, near.end.x, near.end.y)
+            .into_iter()
+            .any(|run| {
+                self.lines(run).any(|l| {
+                    boxes_overlap(&near, &l)
+                        && point_to_segment_dist(pt, l.start, l.end) <= radius_deg
+                })
+            })
     }
 
     /// Minimum distance in nm, capped at `max_nm`.
@@ -331,15 +347,46 @@ impl<'a> CoastlineIndex<'a> {
         let dlat = max_nm / 60.0;
         let dlon = max_nm / (60.0 * coslat);
         let origin = Coord { x: 0.0, y: 0.0 };
+        let frame = |(x, y)| nm_frame(Coord { x, y }, lon, lat, coslat);
+        // Nearest box first: once a box is farther than the nearest segment
+        // found, so is every run after it.
+        let mut runs: Vec<(f64, usize)> = self
+            .candidates(lon - dlon, lat - dlat, lon + dlon, lat + dlat)
+            .into_iter()
+            .map(|run| (self.run_box_distance(run, frame), run))
+            .collect();
+        runs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut best = max_nm;
-        for run in self.candidates(lon - dlon, lat - dlat, lon + dlon, lat + dlat) {
-            for l in self.lines(run) {
-                let a = nm_frame(l.start, lon, lat, coslat);
-                let b = nm_frame(l.end, lon, lat, coslat);
+        for (box_distance, run) in runs {
+            if box_distance > best + ROUNDING_NM {
+                break;
+            }
+            let mut pts = self.run_points(run).map(frame);
+            let Some(mut b) = pts.next() else { continue };
+            for next in pts {
+                let a = std::mem::replace(&mut b, next);
+                let reach = best + ROUNDING_NM;
+                if a.x.min(b.x) > reach
+                    || a.x.max(b.x) < -reach
+                    || a.y.min(b.y) > reach
+                    || a.y.max(b.y) < -reach
+                {
+                    continue;
+                }
                 best = best.min(point_to_segment_dist(origin, a, b));
             }
         }
         best
+    }
+
+    /// Distance from the origin of `frame` to the bounding box of a run.
+    fn run_box_distance(&self, run: usize, frame: impl Fn((f64, f64)) -> Coord<f64>) -> f64 {
+        let b = &self.bbox[run * 4..run * 4 + 4];
+        let min = frame((b[0] as f64 / MICRO, b[1] as f64 / MICRO));
+        let max = frame((b[2] as f64 / MICRO, b[3] as f64 / MICRO));
+        let dx = min.x.max(-max.x).max(0.0);
+        let dy = min.y.max(-max.y).max(0.0);
+        (dx * dx + dy * dy).sqrt()
     }
 
     /// Minimum distance in nm from a query segment to the coastline, capped
@@ -430,6 +477,14 @@ impl<'a> CoastlineIndex<'a> {
     }
 }
 
+/// Do the bounding boxes of the two segments overlap or touch?
+fn boxes_overlap(a: &Line<f64>, b: &Line<f64>) -> bool {
+    a.start.x.min(a.end.x) <= b.start.x.max(b.end.x)
+        && b.start.x.min(b.end.x) <= a.start.x.max(a.end.x)
+        && a.start.y.min(a.end.y) <= b.start.y.max(b.end.y)
+        && b.start.y.min(b.end.y) <= a.start.y.max(a.end.y)
+}
+
 /// A segment endpoint pair as (lon1, lat1, lon2, lat2).
 type LonLatSegment = (f64, f64, f64, f64);
 
@@ -475,7 +530,7 @@ fn nm_lon_radius(max_nm: f64, coslat: f64) -> f64 {
 /// longitude extent `[lon_min, lon_max]` expanded by `dlon` overflows past
 /// +/-180, retry `query` shifted by the opposite full turn (-360 or +360) and
 /// take the minimum. This is the shared antimeridian handling used by both
-/// the point (`min_distance_nm`/`min_distance_deg`) and segment
+/// the point (`min_distance_nm`) and segment
 /// (`segment_min_distance_nm_wrapped`) planar distance queries: stored
 /// coastline segments always live within [-180, 180], so shifting the query
 /// by a full turn puts it in the same frame as segments on the far side of
@@ -610,7 +665,7 @@ mod tests {
         assert!(!idx.crosses_land(0.0, 0.0, 1.0, 1.0));
         assert_eq!(idx.crossing_count(0.0, 0.0, 1.0, 1.0), 0);
         assert_eq!(idx.min_distance_nm(28.0, 36.5, 5.1), 5.1);
-        assert_eq!(idx.min_distance_deg(0.0, 0.0, 1.0), f64::MAX);
+        assert!(!idx.within_deg(0.0, 0.0, 1.0));
     }
 
     #[test]
@@ -637,22 +692,22 @@ mod tests {
     fn grid_clamps_envelope_beyond_the_seam() {
         // A query shifted by +360 (wrap retry) must not index outside the grid.
         let s = CoastlineSections::from_runs(&[vec![(179.98, -0.5), (179.98, 0.5)]]);
-        let d = s.index().min_distance_deg(-179.99, 0.0, 0.05);
-        assert!(
-            (d - 0.03).abs() < 1e-9,
-            "expected ~0.03 deg across the seam, got {d}"
-        );
-        let d2 = s.index().min_distance_deg(-179.99 + 360.0, 0.0, 0.05);
-        assert!(d2.is_finite());
+        // The coast is 0.03 degrees away across the seam.
+        assert!(s.index().within_deg(-179.99, 0.0, 0.0301));
+        assert!(!s.index().within_deg(-179.99, 0.0, 0.0299));
+        assert!(s.index().within_deg(-179.99 + 360.0, 0.0, 0.0301));
     }
 
     #[test]
-    fn min_distance_deg_matches_point_to_segment_distance() {
+    fn within_deg_uses_the_distance_to_the_segment() {
         let s = CoastlineSections::from_runs(&[vec![(0.0, 0.0), (0.0, 1.0), (1.0, 1.0)]]);
         let idx = s.index();
-        assert!(idx.min_distance_deg(0.0, 0.5, 5.0) < 1e-9);
-        assert!((idx.min_distance_deg(0.5, 0.5, 5.0) - 0.5).abs() < 1e-9);
-        assert_eq!(idx.min_distance_deg(50.0, 50.0, 0.5), f64::MAX);
+        assert!(idx.within_deg(0.0, 0.5, 0.0));
+        assert!(idx.within_deg(0.5, 0.5, 0.5));
+        assert!(!idx.within_deg(0.5, 0.5, 0.499));
+        // Inside the box of the search, but outside its circle.
+        assert!(!idx.within_deg(1.4, 1.4, 0.5));
+        assert!(!idx.within_deg(50.0, 50.0, 0.5));
     }
 
     #[test]
@@ -676,6 +731,63 @@ mod tests {
             idx.segment_min_distance_nm(27.9, 36.5, 28.1, 36.5, 5.1),
             0.0
         );
+    }
+
+    /// Skipping far runs and segments must not change any answer: compare
+    /// with a plain scan of every coastline segment.
+    #[test]
+    fn point_queries_match_a_scan_without_the_skips() {
+        // Small deterministic generator, so the test needs no rand crate.
+        let mut seed = 7u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let runs: Vec<Vec<(f64, f64)>> = (0..60)
+            .map(|_| {
+                let (mut x, mut y) = (rnd(), 60.0 + rnd());
+                (0..30)
+                    .map(|_| {
+                        x += (rnd() - 0.5) * 0.04;
+                        y += (rnd() - 0.5) * 0.02;
+                        (x, y)
+                    })
+                    .collect()
+            })
+            .collect();
+        let sections = CoastlineSections::from_runs(&runs);
+        let idx = sections.index();
+        let origin = Coord { x: 0.0, y: 0.0 };
+        let (mut near, mut capped) = (0, 0);
+        for _ in 0..3000 {
+            let (lon, lat) = (rnd() * 1.4 - 0.2, 59.8 + rnd() * 1.4);
+            let coslat = cos_lat_clamped(lat);
+            let want = (0..idx.run_count())
+                .flat_map(|run| idx.lines(run))
+                .map(|l| {
+                    let a = nm_frame(l.start, lon, lat, coslat);
+                    let b = nm_frame(l.end, lon, lat, coslat);
+                    point_to_segment_dist(origin, a, b)
+                })
+                .fold(5.1, f64::min);
+            assert_eq!(idx.min_distance_nm(lon, lat, 5.1), want, "{lon} {lat}");
+            let radius = rnd() * 0.1;
+            let pt = Coord { x: lon, y: lat };
+            let within = (0..idx.run_count())
+                .flat_map(|run| idx.lines(run))
+                .any(|l| point_to_segment_dist(pt, l.start, l.end) <= radius);
+            assert_eq!(
+                idx.within_deg(lon, lat, radius),
+                within,
+                "{lon} {lat} {radius}"
+            );
+            if want < 5.1 {
+                near += 1;
+            } else {
+                capped += 1;
+            }
+        }
+        assert!(near > 300 && capped > 300, "near {near}, capped {capped}");
     }
 
     /// The far-segment skip must not change any answer: compare with a
