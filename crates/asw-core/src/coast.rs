@@ -306,8 +306,8 @@ impl<'a> CoastlineIndex<'a> {
     /// first coastline found.
     pub fn within_deg(&self, lon: f64, lat: f64, radius_deg: f64) -> bool {
         self.within_deg_planar(lon, lat, radius_deg)
-            || (lon + radius_deg > 180.0 && self.within_deg_planar(lon - 360.0, lat, radius_deg))
-            || (lon - radius_deg < -180.0 && self.within_deg_planar(lon + 360.0, lat, radius_deg))
+            || (lon + radius_deg >= 180.0 && self.within_deg_planar(lon - 360.0, lat, radius_deg))
+            || (lon - radius_deg <= -180.0 && self.within_deg_planar(lon + 360.0, lat, radius_deg))
     }
 
     fn within_deg_planar(&self, lon: f64, lat: f64, radius_deg: f64) -> bool {
@@ -677,6 +677,17 @@ mod tests {
     }
 
     #[test]
+    fn crosses_land_counts_a_segment_that_only_touches() {
+        // One touch from each side, for the four comparisons of the box test.
+        let s = CoastlineSections::from_runs(&[vec![(1.0, 0.0), (1.0, 1.0), (2.0, 1.0)]]);
+        let idx = s.index();
+        assert!(idx.crosses_land(0.0, 0.5, 1.0, 0.5));
+        assert!(idx.crosses_land(1.0, 0.5, 2.0, 0.5));
+        assert!(idx.crosses_land(1.5, 0.0, 1.5, 1.0));
+        assert!(idx.crosses_land(1.5, 1.0, 1.5, 2.0));
+    }
+
+    #[test]
     fn crosses_land_antimeridian_no_false_positive_from_far_land() {
         let s = CoastlineSections::from_runs(&[vec![(0.0, -1.0), (0.0, 1.0)]]);
         assert!(!s.index().crosses_land(179.9, 0.0, -179.9, 0.0));
@@ -696,6 +707,23 @@ mod tests {
         assert!(s.index().within_deg(-179.99, 0.0, 0.0301));
         assert!(!s.index().within_deg(-179.99, 0.0, 0.0299));
         assert!(s.index().within_deg(-179.99 + 360.0, 0.0, 0.0301));
+    }
+
+    #[test]
+    fn within_deg_reaches_across_the_seam_from_the_east() {
+        let s = CoastlineSections::from_runs(&[vec![(-179.98, -0.5), (-179.98, 0.5)]]);
+        assert!(s.index().within_deg(179.99, 0.0, 0.0301));
+        assert!(!s.index().within_deg(179.99, 0.0, 0.0299));
+    }
+
+    #[test]
+    fn within_deg_counts_a_coast_at_the_radius_across_the_seam() {
+        // 179.75 + 0.25 is exactly 180: the retry must agree with the `<=`
+        // of the distance test.
+        let west = CoastlineSections::from_runs(&[vec![(-180.0, -0.5), (-180.0, 0.5)]]);
+        assert!(west.index().within_deg(179.75, 0.0, 0.25));
+        let east = CoastlineSections::from_runs(&[vec![(180.0, -0.5), (180.0, 0.5)]]);
+        assert!(east.index().within_deg(-179.75, 0.0, 0.25));
     }
 
     #[test]
