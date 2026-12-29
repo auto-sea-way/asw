@@ -121,10 +121,10 @@ impl LandIndex {
         self.tree.size()
     }
 
-    /// Extract all land polygons from the R-tree.
+    /// All land polygons in the R-tree.
     /// Used to get post-subtraction polygons for coastline extraction.
-    pub fn polygons(&self) -> Vec<Polygon<f64>> {
-        self.tree.iter().map(|lp| lp.polygon.clone()).collect()
+    pub fn polygons(&self) -> Vec<&Polygon<f64>> {
+        self.tree.iter().map(|lp| &lp.polygon).collect()
     }
 
     /// Subtract water polygons from land, creating holes where canals exist.

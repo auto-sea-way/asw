@@ -8,10 +8,15 @@ use tracing::info;
 /// Bounding box: (min_lon, min_lat, max_lon, max_lat)
 pub use asw_core::passages::Bbox;
 
-/// Find all .shp files in a directory.
-fn find_shp_files(dir: &Path) -> Result<Vec<PathBuf>> {
+/// Find all .shp files in a directory. A path to a file gives that file.
+pub fn find_shp_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    if dir.is_file() {
+        return Ok(vec![dir.to_path_buf()]);
+    }
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir).context("Failed to read shapefile directory")? {
+    let entries =
+        std::fs::read_dir(dir).with_context(|| format!("Failed to read shapefiles in {dir:?}"))?;
+    for entry in entries {
         let entry = entry?;
         let path = entry.path();
         if path.extension().map(|e| e == "shp").unwrap_or(false) {
@@ -35,30 +40,19 @@ fn load_polygons_from_file(shp_path: &Path, polygons: &mut Vec<LandPolygon>) -> 
     Ok(())
 }
 
-/// Load land polygons from a shapefile or directory of shapefiles.
+/// Load land polygons from shapefiles.
 /// Returns a LandIndex (R-tree) for point-in-water queries (inverted: not-in-land = water).
 /// Never bbox-filtered: low-resolution H3 cells extend far beyond any build bbox,
 /// and the R-tree handles spatial queries efficiently.
-pub fn load_land_polygons(shp_path: &Path) -> Result<LandIndex> {
+pub fn load_land_polygons(shp_files: &[PathBuf]) -> Result<LandIndex> {
+    info!("Loading land polygons from {:?}", shp_files);
     let mut polygons = Vec::new();
-
-    if shp_path.is_dir() {
-        let shp_files = find_shp_files(shp_path)?;
-        info!(
-            "Loading land polygons from {} shapefiles in {:?}",
-            shp_files.len(),
-            shp_path
-        );
-        let pb = crate::cells::make_progress(shp_files.len(), "shapefiles");
-        for f in &shp_files {
-            load_polygons_from_file(f, &mut polygons)?;
-            pb.inc(1);
-        }
-        pb.finish_and_clear();
-    } else {
-        info!("Loading land polygons from {:?}", shp_path);
-        load_polygons_from_file(shp_path, &mut polygons)?;
+    let pb = crate::cells::make_progress(shp_files.len(), "shapefiles");
+    for f in shp_files {
+        load_polygons_from_file(f, &mut polygons)?;
+        pb.inc(1);
     }
+    pb.finish_and_clear();
 
     info!("Loaded {} land polygons", polygons.len());
     Ok(LandIndex::new(polygons))

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The mobile `Graph.route` rounds `distance_nm` to 0.1 nm, the same as the HTTP `/route` response. Before, it returned the full value, although the two results are meant to be the same.
 - The coast checks in the build skip coastline that is too far away to matter. Shore distances start with the nearest piece of coastline, and the check for cells near the coast stops at the first one it finds. The graph is the same. The router uses the same shore distance and land crossing checks, and the 23 bench routes are the same with and without a 1 nm shore buffer.
 - Routes with a shore buffer are found faster. The clearance check in smoothing now skips coastline segments that are farther from the leg than the nearest one found so far. On the planet graph with a 1 nm buffer the bench routes take 1 to 38 % less time (English Channel 2.3 ms to 1.7 ms, Dardanelles 20.8 ms to 15.6 ms, Rotterdam-Singapore 551 ms to 520 ms). All 23 bench routes are the same as before, with and without a buffer.
+- The build reads the canal water of all passages side by side, next to loading the land, and exports only the polygons it keeps. For the planet this step takes 10 s instead of 29 s on an 8-core desktop, with the extracts already downloaded. The coastline step no longer copies all land polygons.
 
 ### Fixed
 

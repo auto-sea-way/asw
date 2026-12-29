@@ -1,14 +1,16 @@
 use asw_core::COASTLINE_SUBDIVIDE_MAX;
 use geo::{Coord, LineString, Polygon};
 use rayon::prelude::*;
+use std::borrow::Borrow;
 use tracing::info;
 
 /// Extract coastline runs (lon, lat) from land polygons, subdivided to at
 /// most COASTLINE_SUBDIVIDE_MAX vertices so the grid index stays selective.
-pub fn extract_coastline(polygons: &[Polygon<f64>]) -> Vec<Vec<(f64, f64)>> {
+pub fn extract_coastline<P: Borrow<Polygon<f64>> + Sync>(polygons: &[P]) -> Vec<Vec<(f64, f64)>> {
     info!("Extracting coastline from {} polygons...", polygons.len());
     let runs: Vec<Vec<(f64, f64)>> = polygons
         .par_iter()
+        .map(P::borrow)
         .flat_map_iter(|poly| {
             let mut rings = subdivide_ring(poly.exterior());
             for hole in poly.interiors() {
