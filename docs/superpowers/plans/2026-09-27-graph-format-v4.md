@@ -905,7 +905,7 @@ impl<'a> Iterator for NeighborIter<'a> {
         self.pos = new_pos;
         let target = self.prev_target + delta;
         self.prev_target = target;
-        // ponytail: one cell-centre decode per relaxation; cache positions in
+        // One cell-centre decode per relaxation; cache positions in
         // the A* buffers if the bench says this dominates.
         let (lat, lon) = self.graph.node_pos(target);
         let weight_nm = crate::h3::haversine_nm(self.src_lat, self.src_lon, lat, lon) as f32;

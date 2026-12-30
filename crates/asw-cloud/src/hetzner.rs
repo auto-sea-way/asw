@@ -266,7 +266,7 @@ impl HetznerClient {
 
         // Name derives from the key material, so a different key registered
         // from elsewhere can't collide on name.
-        // ponytail: 16-bit hash — a 1-in-65k name collision fails the run;
+        // 16-bit hash — a 1-in-65k name collision fails the run;
         // widen short_hash if that ever happens.
         let name = format!("asw-{}", short_hash(&pubkey));
         let key = self.create_ssh_key(&name, &pubkey)?;

@@ -25,7 +25,7 @@ v3 gets it onto a phone.
   pages it needs.
 - Node ids stay plain sorted `u64`. The "64-entry blocks with u16 deltas" idea from the
   original contract does not work: measured on the Marmaris graph, 0 of 1342 blocks fit and
-  only 53 % of consecutive deltas fit u16. `ponytail:` u64 ids cost 315 MB on the planet;
+  only 53 % of consecutive deltas fit u16. Known limit: u64 ids cost 315 MB on the planet;
   a per-block varint scheme is the upgrade path if the file must shrink.
 - No stored edge weights. Verified: every v3 weight is centre-to-centre haversine within
   the u16 rounding (max deviation 0.005 nm). Weight is recomputed at query time.
@@ -108,7 +108,7 @@ enum Bytes { Mmap(memmap2::Mmap), Owned(Vec<u8>) }
   `h3_lookup(h3)`.
 - `neighbors(i)` keeps its `(u32, f32)` item type. The weight is
   `haversine_nm(node_pos(i), node_pos(target))`, with the source position decoded once per
-  iterator. Routing code does not change. `ponytail:` one `cell_center` decode per edge
+  iterator. Routing code does not change. Known limit: one `cell_center` decode per edge
   relaxation; cache positions in the A* buffers if the bench shows it.
 - Typed section access is one small unsafe helper that asserts alignment and length and
   returns `&[T]` for `u8`, `u32`, `u64`, `i32`.

@@ -237,7 +237,7 @@ pub fn astar(
     corridor: Option<&[u64]>,
 ) -> Option<(Vec<u32>, f64)> {
     // Priority queue: (f_score bits, node_id).
-    // ponytail: f >= 0 always (g and haversine h are non-negative), so the
+    // f >= 0 always (g and haversine h are non-negative), so the
     // raw IEEE-754 bit pattern orders exactly like the float. Swap in
     // ordered-float if a negative or NaN score ever becomes possible.
     let mut open: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
@@ -354,7 +354,7 @@ pub fn smooth_indices(
 
     let threshold = |i: usize, j: usize| -> f64 {
         if use_buffer {
-            // ponytail: O(n) slice scan per probe; the coastline queries
+            // O(n) slice scan per probe; the coastline queries
             // dwarf it (a sparse table measured no faster with the anchor
             // search).
             let raw_min = shore_dist[i..=j].iter().min().copied();
@@ -385,7 +385,7 @@ pub fn smooth_indices(
     // New York at a 1 nm buffer ran up the African coast, 95 nm too long).
     // With a buffer, search for the shortest route over anchor points: the
     // corners of this pass and evenly spaced raw nodes.
-    // ponytail: buffer only; without one it changed none of 225 test routes
+    // Buffer only; without one it changed none of 225 test routes
     // and cost up to 3x the smoothing time on short routes.
     if use_buffer {
         let greedy_cost = kept_len(coords, &result) + LAND_LEG_COST_NM * land_segs.len() as f64;
@@ -519,7 +519,7 @@ const LAND_LEG_COST_NM: f64 = 1.0e6;
 /// are always possible, so the result is never longer than the shortest of
 /// them. Returns the kept indices, the land legs and the cost (length plus
 /// `LAND_LEG_COST_NM` per land leg).
-// ponytail: anchors and ANCHOR_TRIES bound the land checks; a route over all
+// Anchors and ANCHOR_TRIES bound the land checks; a route over all
 // raw nodes would be exact but needs O(n^2) of them.
 fn shortest_over_anchors(
     coords: &[[f64; 2]],
@@ -625,7 +625,7 @@ fn kept_len(coords: &[[f64; 2]], kept: &[usize]) -> f64 {
 
 /// Passes of `refine_corners`: moving a corner can open a better place for
 /// its neighbours.
-// ponytail: fixed cap, a shortest path over all raw nodes is exact but needs
+// Fixed cap, a shortest path over all raw nodes is exact but needs
 // O(n^2) land checks.
 const REFINE_PASSES: usize = 5;
 

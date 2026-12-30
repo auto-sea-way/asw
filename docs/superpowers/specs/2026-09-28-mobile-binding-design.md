@@ -102,7 +102,7 @@ message. `route`: a shore buffer outside 0 to 5 nm or a non-finite coordinate is
 - Mapped file pages are clean and evictable; on iOS they do not count against the jetsam
   limit the way heap does.
 - All calls are synchronous and safe from any thread. Routes serialise on the single
-  buffer set (`ponytail:` one set per Graph; a pool if a phone ever routes concurrently).
+  buffer set (known limit: one set per Graph; a pool if a phone ever routes concurrently).
   `is_water` calls run concurrently without locking.
 
 ## 6. Packaging
