@@ -8,7 +8,7 @@
 //!    pairs whose Pub 151 track is a shortest navigable route are used: no
 //!    traffic-lane tracks (New York to northern Europe runs south of the
 //!    Nantucket lanes, about 3 % longer) and no ports up a river the graph
-//!    has no water for (Rotterdam, Shanghai).
+//!    has no water for (Shanghai).
 //! 2. Land: Natural Earth 1:10m land polygons, v5.1.1, public domain,
 //!    https://www.naturalearthdata.com/downloads/10m-physical-vectors/10m-land/.
 //!    Every water leg is walked along its great circle; no point may be

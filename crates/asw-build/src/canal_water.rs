@@ -14,7 +14,32 @@ use crate::shapefile::{polygon_intersects_bbox, Bbox};
 /// OSM `water=` tag values kept as canal water. Features without a matching
 /// tag (unnamed ponds, etc.) are excluded to avoid pulling in thousands of
 /// irrelevant water bodies from the regional PBF.
-const WATER_TYPES: &[&str] = &["lock", "reservoir", "lake", "river", "canal"];
+const WATER_TYPES: &[&str] = &[
+    "lock",
+    "reservoir",
+    "lake",
+    "river",
+    "canal",
+    "harbour",
+    "estuary",
+    "lagoon",
+];
+
+/// Water without a `water=` tag that a passage needs, by its OSM name. The
+/// first is on the way to Montreal, the others are the port of Mombasa.
+const UNTAGGED_WATER: &[&str] = &[
+    "Estuaire moyen du Fleuve Saint-Laurent",
+    "Kilindini Harbour",
+    "Likoni Channel",
+];
+
+/// Is `natural=water` with these `water=` and `name=` tags canal water?
+fn is_canal_water(water: Option<&str>, name: Option<&str>) -> bool {
+    match water {
+        Some(water) => WATER_TYPES.contains(&water),
+        None => name.is_some_and(|n| UNTAGGED_WATER.contains(&n)),
+    }
+}
 
 /// Extract canal water polygons for all passages that have a `geofabrik_url`.
 pub fn extract_canal_water(
@@ -25,7 +50,8 @@ pub fn extract_canal_water(
     let canal_dir = work_dir.join("canal-water");
     std::fs::create_dir_all(&canal_dir)?;
 
-    let mut wanted: Vec<(&Passage, &str)> = Vec::new();
+    // Passages that use the same extract read it together.
+    let mut wanted: Vec<(&str, Vec<&Passage>)> = Vec::new();
     for passage in passages {
         let Some(url) = passage.geofabrik_url else {
             continue;
@@ -35,7 +61,10 @@ pub fn extract_canal_water(
             info!("Skipping canal '{}' — outside build bbox", passage.name);
             continue;
         }
-        wanted.push((passage, url));
+        match wanted.iter_mut().find(|(u, _)| *u == url) {
+            Some((_, group)) => group.push(passage),
+            None => wanted.push((url, vec![passage])),
+        }
     }
     if wanted.is_empty() {
         return Ok(Vec::new());
@@ -49,16 +78,20 @@ pub fn extract_canal_water(
         );
     }
 
-    // One download at a time: passages can share an extract.
-    for (_, url) in &wanted {
+    for (url, _) in &wanted {
         download_extract(url, &canal_dir)?;
     }
 
     let water: Vec<Vec<Polygon<f64>>> = wanted
         .par_iter()
-        .map(|(passage, url)| {
-            let water = read_passage_water(passage, &extract_path(url, &canal_dir), &canal_dir)?;
-            info!("{} water polygons for '{}'", water.len(), passage.name);
+        .map(|(url, group)| {
+            let water = read_water(group, &extract_path(url, &canal_dir), &canal_dir)?;
+            let names: Vec<&str> = group.iter().map(|p| p.name).collect();
+            info!(
+                "{} water polygons for '{}'",
+                water.len(),
+                names.join("', '")
+            );
             Ok(water)
         })
         .collect::<Result<_>>()?;
@@ -105,29 +138,30 @@ fn download_extract(url: &str, work_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Water polygons of the extract at `pbf_path` that touch the passage.
-fn read_passage_water(
-    passage: &Passage,
+/// Water polygons of the extract at `pbf_path` that touch one of the passages.
+fn read_water(
+    passages: &[&Passage],
     pbf_path: &Path,
     work_dir: &Path,
 ) -> Result<Vec<Polygon<f64>>> {
     // Step 1: osmium tags-filter for the water types we keep. osmium reads the
     // extract several times and drops it from memory after each pass, unless
     // told not to.
-    let safe_name = passage.name.to_lowercase().replace(' ', "-");
-    let filtered_path = work_dir.join(format!("{safe_name}-water.osm.pbf"));
+    let extract = pbf_path.file_name().unwrap_or_default().to_string_lossy();
+    let filtered_path = work_dir.join(format!("water-{extract}"));
     let status = Command::new("osmium")
         .env("OSMIUM_CLEAN_PAGE_CACHE_AFTER_READ", "no")
         .arg("tags-filter")
         .arg(pbf_path)
         .arg(format!("wr/water={}", WATER_TYPES.join(",")))
+        .arg(format!("wr/name={}", UNTAGGED_WATER.join(",")))
         .arg("-o")
         .arg(&filtered_path)
         .args(["-f", "pbf,pbf_compression=none", "--overwrite"])
         .status()
         .context("Failed to run osmium tags-filter")?;
     if !status.success() {
-        anyhow::bail!("osmium tags-filter failed for {}", passage.name);
+        anyhow::bail!("osmium tags-filter failed for {extract}");
     }
 
     // Step 2: osmium export, read while it is written
@@ -141,18 +175,18 @@ fn read_passage_water(
     let lines = BufReader::new(export.stdout.take().expect("piped stdout")).lines();
     let mut polygons = Vec::new();
     for line in lines {
-        polygons.extend(passage_polygons(&line?, passage)?);
+        polygons.extend(passage_polygons(&line?, passages)?);
     }
     if !export.wait()?.success() {
-        anyhow::bail!("osmium export failed for {}", passage.name);
+        anyhow::bail!("osmium export failed for {extract}");
     }
     let _ = std::fs::remove_file(&filtered_path);
     Ok(polygons)
 }
 
-/// The polygons of one exported feature that touch the passage, when it is
-/// water of a type we keep.
-fn passage_polygons(line: &str, passage: &Passage) -> Result<Vec<Polygon<f64>>> {
+/// The polygons of one exported feature that touch one of the passages, when it
+/// is water we keep.
+fn passage_polygons(line: &str, passages: &[&Passage]) -> Result<Vec<Polygon<f64>>> {
     // Each line starts with a record separator. An export without any feature
     // is one empty line.
     let line = line.trim_start_matches('\u{1e}');
@@ -161,7 +195,7 @@ fn passage_polygons(line: &str, passage: &Passage) -> Result<Vec<Polygon<f64>>> 
     }
     let feature: geojson::Feature = line.parse().context("Failed to parse GeoJSON")?;
     let tag = |name: &str| feature.property(name).and_then(|v| v.as_str());
-    if tag("natural") != Some("water") || !tag("water").is_some_and(|w| WATER_TYPES.contains(&w)) {
+    if tag("natural") != Some("water") || !is_canal_water(tag("water"), tag("name")) {
         return Ok(Vec::new());
     }
     let mut polygons = feature
@@ -169,7 +203,11 @@ fn passage_polygons(line: &str, passage: &Passage) -> Result<Vec<Polygon<f64>>> 
         .as_ref()
         .map(|g| geojson_geometry_to_polygons(&g.value))
         .unwrap_or_default();
-    polygons.retain(|p| polygon_intersects_bbox(p, passage.corridor));
+    let wanted = |p: &Polygon<f64>| {
+        let touches = |passage: &&Passage| polygon_intersects_bbox(p, passage.corridor);
+        passages.iter().any(touches)
+    };
+    polygons.retain(wanted);
     Ok(polygons)
 }
 
@@ -224,14 +262,18 @@ mod tests {
                  \"type\":\"Polygon\",\"coordinates\":[[[{lon},54.0],[{e},54.0],[{e},{n}],[{lon},54.0]]]}}}}"
             )
         };
-        let count = |line: &str| passage_polygons(line, kiel).unwrap().len();
+        let suez = PASSAGES.iter().find(|p| p.name == "Suez Canal").unwrap();
+        let count = |line: &str| passage_polygons(line, &[suez, kiel]).unwrap().len();
         let canal = r#""natural":"water","water":"canal""#;
         assert_eq!(count(&line(canal, 9.5)), 1);
         assert_eq!(count(&line(canal, 12.0)), 0, "outside the passage");
         assert_eq!(count(&line(r#""natural":"water","water":"pond""#, 9.5)), 0);
         assert_eq!(count(&line(r#""natural":"water""#, 9.5)), 0);
+        let named = r#""natural":"water","name":"Likoni Channel""#;
+        assert_eq!(count(&line(named, 9.5)), 1);
+        assert_eq!(count(&line(&format!(r#"{named},"water":"pond""#), 9.5)), 0);
         assert_eq!(count(&line(r#""water":"canal""#, 9.5)), 0);
         assert_eq!(count(""), 0);
-        assert!(passage_polygons("not json", kiel).is_err());
+        assert!(passage_polygons("not json", &[kiel]).is_err());
     }
 }

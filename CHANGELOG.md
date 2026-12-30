@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Ports on rivers and in lagoons that are now reached by water: Rotterdam, Antwerp, Hamburg, Southampton, Montreal, Norfolk, Savannah, Chattogram, Yangon, Bangkok, Ho Chi Minh City, Mombasa and Abidjan. Before, a route jumped over land from the port to the nearest water in the graph (Hamburg to the Baltic, for example). They need a rebuilt graph.
+- The build also takes passage water tagged `water=harbour`, `water=estuary` or `water=lagoon`, and three waters without a `water` tag by name. Passages that share an extract read it once.
+
 ### Changed
 
 - The graph build is much faster and gives the same graph. It keeps the edges of each land polygon in small groups, so a cell is tested only against the edges near it, and in passage zones it drops cells deep inland before it splits them. On an 8-core desktop the Corinth Canal region takes 6 s instead of 36 s, the west end of the Kiel Canal 7 s instead of 438 s.

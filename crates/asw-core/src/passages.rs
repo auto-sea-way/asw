@@ -47,7 +47,9 @@ impl From<(f64, f64, f64, f64)> for Bbox {
 /// generating flat-resolution corridor cells.
 pub struct Passage {
     pub name: &'static str,
-    /// Bounding box around the waterway.
+    /// Where cells are refined, usually a box around the waterway. It also picks
+    /// the water from the extract: every water polygon whose bounding box
+    /// overlaps it, whole. So a small box can bring in a long stretch of river.
     pub corridor: Bbox,
     /// Cascade refines to this resolution within zone
     pub leaf_resolution: u8,
@@ -833,6 +835,151 @@ pub static PASSAGES: &[Passage] = &[
         corridor: Bbox::new(-3.8640, 48.5857, -3.8336, 48.6234),
         leaf_resolution: 13, // ~34m
         geofabrik_url: None,
+        cut: None,
+    },
+    Passage {
+        name: "Lower Elbe, Germany",
+        corridor: Bbox::new(9.33, 53.55, 9.85, 53.83),
+        leaf_resolution: 10, // ~2 km
+        geofabrik_url: Some(
+            "https://download.geofabrik.de/europe/germany/schleswig-holstein-latest.osm.pbf",
+        ),
+        cut: None,
+    },
+    Passage {
+        name: "Port of Hamburg, Germany",
+        corridor: Bbox::new(9.70, 53.50, 9.96, 53.55),
+        leaf_resolution: 11, // ~300m in the Koehlbrand
+        geofabrik_url: Some("https://download.geofabrik.de/europe/germany/hamburg-latest.osm.pbf"),
+        cut: None,
+    },
+    Passage {
+        name: "Scheldt at Antwerp, Belgium",
+        // Ends short of the Zoommeer, so the Scheldt-Rhine Canal stays a dead
+        // end and Antwerp to Rotterdam goes by sea.
+        corridor: Bbox::new(4.21, 51.24, 4.39, 51.39),
+        leaf_resolution: 11, // ~400m
+        geofabrik_url: Some("https://download.geofabrik.de/europe/belgium-latest.osm.pbf"),
+        cut: None,
+    },
+    Passage {
+        name: "Port of Rotterdam, Netherlands",
+        // From the sea to the city docks.
+        corridor: Bbox::new(4.05, 51.865, 4.52, 51.985),
+        leaf_resolution: 11, // ~400m
+        geofabrik_url: Some(
+            "https://download.geofabrik.de/europe/netherlands/zuid-holland-latest.osm.pbf",
+        ),
+        cut: None,
+    },
+    // The St Lawrence from the sea to Montreal. Each box overlaps the
+    // bounding box of one stretch of the river, which brings in the whole
+    // stretch; a box over the whole river would also bring in thousands of
+    // lakes.
+    Passage {
+        name: "St Lawrence at Montreal, Canada",
+        corridor: Bbox::new(-73.55, 45.50, -73.12, 46.03),
+        leaf_resolution: 11, // ~600m
+        geofabrik_url: Some(
+            "https://download.geofabrik.de/north-america/canada/quebec-latest.osm.pbf",
+        ),
+        cut: None,
+    },
+    Passage {
+        name: "Lac Saint-Pierre, Canada",
+        corridor: Bbox::new(-72.85, 46.20, -72.80, 46.22),
+        leaf_resolution: 10, // ~10 km
+        geofabrik_url: Some(
+            "https://download.geofabrik.de/north-america/canada/quebec-latest.osm.pbf",
+        ),
+        cut: None,
+    },
+    Passage {
+        name: "St Lawrence at Quebec, Canada",
+        corridor: Bbox::new(-71.25, 46.79, -71.18, 46.82),
+        leaf_resolution: 10, // ~1 km
+        geofabrik_url: Some(
+            "https://download.geofabrik.de/north-america/canada/quebec-latest.osm.pbf",
+        ),
+        cut: None,
+    },
+    Passage {
+        name: "St Lawrence Middle Estuary, Canada",
+        corridor: Bbox::new(-69.96, 47.68, -69.92, 47.71),
+        leaf_resolution: 10, // ~20 km
+        geofabrik_url: Some(
+            "https://download.geofabrik.de/north-america/canada/quebec-latest.osm.pbf",
+        ),
+        cut: None,
+    },
+    Passage {
+        name: "Karnaphuli at Chattogram, Bangladesh",
+        corridor: Bbox::new(91.78, 22.21, 91.87, 22.36),
+        leaf_resolution: 11, // ~400m
+        geofabrik_url: Some("https://download.geofabrik.de/asia/bangladesh-latest.osm.pbf"),
+        cut: None,
+    },
+    Passage {
+        name: "Yangon River, Myanmar",
+        corridor: Bbox::new(96.13, 16.49, 96.34, 16.77),
+        leaf_resolution: 11, // ~600m
+        geofabrik_url: Some("https://download.geofabrik.de/asia/myanmar-latest.osm.pbf"),
+        cut: None,
+    },
+    Passage {
+        name: "Rivers to Ho Chi Minh City, Vietnam",
+        corridor: Bbox::new(106.74, 10.40, 106.97, 10.77),
+        leaf_resolution: 11, // ~400m
+        geofabrik_url: Some("https://download.geofabrik.de/asia/vietnam-latest.osm.pbf"),
+        cut: None,
+    },
+    Passage {
+        name: "Chao Phraya at Bangkok, Thailand",
+        corridor: Bbox::new(100.50, 13.53, 100.62, 13.72),
+        leaf_resolution: 11, // ~300m
+        geofabrik_url: Some("https://download.geofabrik.de/asia/thailand-latest.osm.pbf"),
+        cut: None,
+    },
+    Passage {
+        name: "Vridi Canal at Abidjan, Ivory Coast",
+        // A sea-level fairway without locks, so `canals=false` keeps it open.
+        corridor: Bbox::new(-4.05, 5.22, -3.98, 5.32),
+        leaf_resolution: 11, // ~300m
+        geofabrik_url: Some("https://download.geofabrik.de/africa/ivory-coast-latest.osm.pbf"),
+        cut: None,
+    },
+    Passage {
+        name: "Port of Mombasa, Kenya",
+        corridor: Bbox::new(39.60, -4.09, 39.68, -4.03),
+        leaf_resolution: 11, // ~400m
+        geofabrik_url: Some("https://download.geofabrik.de/africa/kenya-latest.osm.pbf"),
+        cut: None,
+    },
+    Passage {
+        name: "Southampton Water, England",
+        corridor: Bbox::new(-1.48, 50.81, -1.29, 50.92),
+        leaf_resolution: 11, // ~500m
+        geofabrik_url: Some(
+            "https://download.geofabrik.de/europe/united-kingdom/england/hampshire-latest.osm.pbf",
+        ),
+        cut: None,
+    },
+    Passage {
+        name: "Savannah River, USA",
+        corridor: Bbox::new(-81.16, 32.03, -80.85, 32.14),
+        leaf_resolution: 11, // ~200m
+        geofabrik_url: Some(
+            "https://download.geofabrik.de/north-america/us/georgia-latest.osm.pbf",
+        ),
+        cut: None,
+    },
+    Passage {
+        name: "Elizabeth River at Norfolk, USA",
+        corridor: Bbox::new(-76.36, 36.83, -76.28, 37.00),
+        leaf_resolution: 11, // ~700m
+        geofabrik_url: Some(
+            "https://download.geofabrik.de/north-america/us/virginia-latest.osm.pbf",
+        ),
         cut: None,
     },
     Passage {
