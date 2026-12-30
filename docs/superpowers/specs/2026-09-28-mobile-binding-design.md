@@ -96,7 +96,7 @@ message. `route`: a shore buffer outside 0 to 5 nm or a non-finite coordinate is
   one or a few 0.1° grid cells and the coastline runs they list: tens of kilobytes
   resident per call.
 - `route` allocates the A* buffers on first use; they are zero-filled (`calloc`, lazy
-  pages) and 33 bytes per node of virtual memory, resident only where the search
+  pages) and 34 bytes per node of virtual memory, resident only where the search
   touches. A route between two fixes minutes apart touches a few hundred kilobytes; a
   transoceanic route tens of megabytes.
 - Mapped file pages are clean and evictable; on iOS they do not count against the jetsam

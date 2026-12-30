@@ -1,6 +1,6 @@
 /// Reusable buffers for A* search to avoid per-request allocation.
 ///
-/// Per-node state (`g_score`, `came_from`, `closed`, `h_score`, `pos`) is guarded by
+/// Per-node state (`g_score`, `came_from`, `closed`, `h_score`, `pos`, `hops`) is guarded by
 /// a generation counter (`gen`/`current_gen`) instead of being eagerly
 /// cleared: a node's entry is only meaningful when `gen[node] ==
 /// current_gen`. `reset()` therefore just bumps `current_gen` (O(1)) rather
@@ -20,6 +20,9 @@ pub struct AstarBuffers {
     /// Cached cell centre `[lat, lon]` per node, filled on first touch
     /// alongside `h_score`, so edge relaxation never decodes an H3 cell.
     pub(crate) pos: Vec<[f64; 2]>,
+    /// Hops since the node that lengths are measured from, written together
+    /// with `came_from`.
+    pub(crate) hops: Vec<u8>,
     gen: Vec<u32>,
     current_gen: u32,
 }
@@ -36,6 +39,7 @@ impl AstarBuffers {
             closed: vec![false; num_nodes],
             h_score: vec![0.0; num_nodes],
             pos: vec![[0.0, 0.0]; num_nodes],
+            hops: vec![0; num_nodes],
             gen: vec![0; num_nodes],
             // Start at 1 so the all-zero `gen` vec from a fresh allocation is
             // immediately treated as "never touched" (0 != 1).
@@ -62,7 +66,7 @@ impl AstarBuffers {
     /// are reset to their defaults here unconditionally on first touch.
     ///
     /// Must be called before reading or writing `g_score`, `came_from`,
-    /// `closed`, `h_score` or `pos` for a given node in a given generation.
+    /// `closed`, `h_score`, `pos` or `hops` for a given node in a given generation.
     #[inline]
     pub(crate) fn touch(&mut self, node: u32) -> bool {
         let idx = node as usize;

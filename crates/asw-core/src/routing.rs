@@ -212,21 +212,36 @@ pub fn shore_buffer_q(buffer_nm: f64) -> Option<u8> {
 /// Fixed penalty strength: nothing varies it per request.
 const SHORE_K: f32 = 15.0;
 
-/// Weight multiplier for an edge into a node `d` shore_dist units from shore:
-/// `1 + SHORE_K * (1 - d/buffer_q)` inside the buffer, 1 outside.
+/// Extra cost per nm of a hop into a node `d` shore_dist units from shore:
+/// `SHORE_K * (1 - d/buffer_q)` inside the buffer, 0 outside.
 #[inline]
-fn shore_factor(d: u8, buffer_q: u8) -> f32 {
+fn shore_penalty(d: u8, buffer_q: u8) -> f32 {
     if d >= buffer_q {
-        1.0
+        0.0
     } else {
-        1.0 + SHORE_K * (1.0 - d as f32 / buffer_q as f32)
+        SHORE_K * (1.0 - d as f32 / buffer_q as f32)
     }
 }
+
+/// Hops over which `astar` measures a straight line. A path over hexagons is
+/// up to 15 % longer than the line it follows, by an amount that depends on
+/// the heading, so hop by hop two ways between the same ports do not compare:
+/// Rotterdam to New York is shorter round Scotland that way, although the line
+/// through the Channel is 115 nm shorter.
+const SPAN_HOPS: u8 = 4;
+
+/// Share of the hop by hop length in the cost. The straight line says nothing
+/// about the nodes between its ends; this share keeps them close to it.
+const HOP_SHARE: f64 = 0.1;
 
 /// A* pathfinding with haversine heuristic. `shore` is the clearance from
 /// `shore_buffer_q`, or None for no penalty. Never enters an area that
 /// `closures` closes. With `corridor` (sorted region ids from
 /// `coarse::corridor`) it only expands nodes in those regions.
+///
+/// Lengths are measured from the node's anchor, up to `SPAN_HOPS` hops back
+/// on its path. Returns the node path and its cost in nm: the length measured
+/// this way plus the shore penalty.
 pub fn astar(
     graph: &RoutingGraph,
     start: u32,
@@ -237,15 +252,17 @@ pub fn astar(
     corridor: Option<&[u64]>,
 ) -> Option<(Vec<u32>, f64)> {
     // Priority queue: (f_score bits, node_id).
-    // f >= 0 always (g and haversine h are non-negative), so the
-    // raw IEEE-754 bit pattern orders exactly like the float. Swap in
-    // ordered-float if a negative or NaN score ever becomes possible.
+    // f >= 0 always (g is at least the anchor's g, and haversine h is
+    // non-negative), so the raw IEEE-754 bit pattern orders exactly like the
+    // float. Swap in ordered-float if a negative or NaN score ever becomes
+    // possible.
     let mut open: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
 
     let goal_pos = graph.node_pos(goal);
 
     touch_and_cache_h(buffers, start, graph, goal_pos, closures, corridor);
     buffers.g_score[start as usize] = 0.0;
+    buffers.hops[start as usize] = 0;
     let h_start = buffers.h_score[start as usize];
     open.push(Reverse((h_start.to_bits(), start)));
 
@@ -259,8 +276,8 @@ pub fn astar(
                 path.push(node);
             }
             path.reverse();
-            let total_dist = buffers.g_score[goal as usize] as f64;
-            return Some((path, total_dist));
+            let cost = buffers.g_score[goal as usize] as f64;
+            return Some((path, cost));
         }
 
         touch_and_cache_h(buffers, current, graph, goal_pos, closures, corridor);
@@ -271,31 +288,33 @@ pub fn astar(
 
         let current_g = buffers.g_score[current as usize];
         let [clat, clon] = buffers.pos[current as usize];
+        // The path to a closed node is final, so its anchor is `hops` parents
+        // back.
+        let hops = buffers.hops[current as usize] % SPAN_HOPS;
+        let anchor = (0..hops).fold(current, |n, _| buffers.came_from[n as usize]);
+        let [alat, alon] = buffers.pos[anchor as usize];
+        let line_to_current = haversine_nm(alat, alon, clat, clon);
 
         for neighbor in graph.neighbor_ids(current) {
             touch_and_cache_h(buffers, neighbor, graph, goal_pos, closures, corridor);
             if buffers.closed[neighbor as usize] {
                 continue;
             }
-            // Edge length from the cached centres: one haversine per
-            // relaxation, no H3 decode (the file stores no weights).
+            // Lengths from the cached centres: no H3 decode (the file stores
+            // no weights).
             let [nlat, nlon] = buffers.pos[neighbor as usize];
-            let weight = haversine_nm(clat, clon, nlat, nlon) as f32;
-            let weight = match shore {
-                Some(q) => {
-                    let f = shore_factor(graph.shore_dist(neighbor), q);
-                    if f > 1.0 && in_canal(nlat, nlon) {
-                        weight
-                    } else {
-                        weight * f
-                    }
-                }
-                None => weight,
+            let line = haversine_nm(alat, alon, nlat, nlon) - line_to_current;
+            let hop = haversine_nm(clat, clon, nlat, nlon);
+            let length = ((1.0 - HOP_SHARE) * line + HOP_SHARE * hop) as f32;
+            let penalty = match shore.map(|q| shore_penalty(graph.shore_dist(neighbor), q)) {
+                Some(p) if p > 0.0 && !in_canal(nlat, nlon) => p * hop as f32,
+                _ => 0.0,
             };
-            let tentative_g = current_g + weight;
+            let tentative_g = current_g + length + penalty;
             if tentative_g < buffers.g_score[neighbor as usize] {
                 buffers.g_score[neighbor as usize] = tentative_g;
                 buffers.came_from[neighbor as usize] = current;
+                buffers.hops[neighbor as usize] = hops + 1;
                 let h = buffers.h_score[neighbor as usize];
                 let f = tentative_g + h;
                 open.push(Reverse((f.to_bits(), neighbor)));
@@ -962,7 +981,7 @@ fn compute_route(
     }
 
     let shore = shore_buffer_q(shore_buffer_nm);
-    // Long routes: fine A* inside the corridor along the coarse path. No
+    // Long routes: fine A* inside the corridor along the coarse paths. No
     // corridor (short route) or nothing found inside it: search everything.
     // An end point in the region of a closed canal also gets no corridor:
     // its coarse node can include the canal itself, and a corridor through
@@ -980,7 +999,7 @@ fn compute_route(
         buffers.reset();
         r
     });
-    let (raw_path, _distance_nm) = match found {
+    let (raw_path, _) = match found {
         Some(r) => r,
         None => astar(graph, start, goal, buffers, shore, closures, None)?,
     };
@@ -1039,6 +1058,14 @@ mod tests {
             .sum()
     }
 
+    /// Cost `astar` gives a path without penalty: the straight lines between
+    /// every `SPAN_HOPS`-th node and the last, plus the share of the hops.
+    fn path_cost(g: &RoutingGraph, path: &[u32]) -> f64 {
+        let mut anchors: Vec<u32> = path.iter().copied().step_by(SPAN_HOPS as usize).collect();
+        anchors.push(*path.last().unwrap());
+        (1.0 - HOP_SHARE) * path_len(g, &anchors) + HOP_SHARE * path_len(g, path)
+    }
+
     /// Returns (graph, node_a, node_d): a diamond A-B-D / A-C-D of ~60 nm edges.
     fn diamond_graph() -> (RoutingGraph, u32, u32) {
         // Points spaced far enough apart to map to distinct H3 cells at res-5
@@ -1086,10 +1113,88 @@ mod tests {
         let result = astar(&g, node_a, node_d, &mut buffers, None, DEFAULT, None);
         assert!(result.is_some());
         let (path, cost) = result.unwrap();
-        assert!((cost - path_len(&g, &path)).abs() < 1e-3, "cost was {cost}");
+        assert!(
+            (cost - path_cost(&g, &path)).abs() < 1e-3,
+            "cost was {cost}"
+        );
+        // The corner between A and D counts, although it is off the line
+        assert!(cost > path_len(&g, &[node_a, node_d]) + 1.0);
         assert_eq!(path.len(), 3);
         assert_eq!(path[0], node_a);
         assert_eq!(*path.last().unwrap(), node_d);
+    }
+
+    #[test]
+    fn astar_compares_ways_by_the_line_they_follow() {
+        // Two ways of 8 hops from (0, 0) to (0, 8): a zigzag along the
+        // equator, and two straight legs over a corner at (1.6, 4). Hop by hop
+        // the corner is shorter; the line along the equator is the short one.
+        let zigzag = (0..=8).map(|i| match i {
+            0 | 8 => (0.0, i as f64),
+            _ => (if i % 2 == 0 { -0.3 } else { 0.3 }, i as f64),
+        });
+        let corner = (1..8).map(|i| (0.4 * (4 - i32::abs(i - 4)) as f64, i as f64));
+        let coords: Vec<(f64, f64)> = zigzag.chain(corner).collect();
+        let cell = |i: usize| {
+            let at = h3o::LatLng::new(coords[i].0, coords[i].1).unwrap();
+            u64::from(at.to_cell(h3o::Resolution::Five))
+        };
+        let mut order: Vec<usize> = (0..coords.len()).collect();
+        order.sort_by_key(|&i| cell(i));
+        let mut b = GraphBuilder::default();
+        let mut ids = vec![0; coords.len()];
+        for i in order {
+            ids[i] = b.add_node(cell(i), 255);
+        }
+        let zigzag = ids[..=8].to_vec();
+        let corner = [&ids[..1], &ids[9..], &ids[8..9]].concat();
+        for w in zigzag.windows(2).chain(corner.windows(2)) {
+            b.add_edge(w[0], w[1]);
+        }
+        let g = b.build();
+        assert!(path_len(&g, &corner) < path_len(&g, &zigzag));
+
+        let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
+        for (from, to) in [(ids[0], ids[8]), (ids[8], ids[0])] {
+            buffers.reset();
+            let (mut path, cost) = astar(&g, from, to, &mut buffers, None, DEFAULT, None).unwrap();
+            let expected = path_cost(&g, &path);
+            assert!((cost - expected).abs() < 1e-2, "{cost} != {expected}");
+            if from == ids[8] {
+                path.reverse();
+            }
+            assert_eq!(path, zigzag);
+        }
+    }
+
+    #[test]
+    fn astar_charges_the_shore_penalty_on_the_hop_length() {
+        // Three nodes on the shore with a sharp corner, so the hops are much
+        // longer than the line from the first to the last.
+        let cell = |lat: f64, lon: f64| {
+            let at = h3o::LatLng::new(lat, lon).unwrap();
+            u64::from(at.to_cell(h3o::Resolution::Five))
+        };
+        let mut nodes = [
+            (cell(0.0, 0.0), 0),
+            (cell(1.0, 0.2), 1),
+            (cell(0.0, 0.4), 2),
+        ];
+        nodes.sort();
+        let mut b = GraphBuilder::default();
+        let mut path = [0; 3];
+        for (h3, i) in nodes {
+            path[i] = b.add_node(h3, 0);
+        }
+        b.add_edge(path[0], path[1]);
+        b.add_edge(path[1], path[2]);
+        let g = b.build();
+
+        let mut buffers = crate::astar_pool::AstarBuffers::new(g.num_nodes() as usize);
+        let buffer = shore_buffer_q(1.0);
+        let (_, cost) = astar(&g, path[0], path[2], &mut buffers, buffer, DEFAULT, None).unwrap();
+        let expected = path_cost(&g, &path) + SHORE_K as f64 * path_len(&g, &path);
+        assert!((cost - expected).abs() < 1e-2, "{cost} != {expected}");
     }
 
     #[test]
@@ -1203,10 +1308,10 @@ mod tests {
                                                      // this ceils to 8 instead of the intended exact 7.
         assert_eq!(shore_buffer_q(0.14), Some(7));
 
-        assert_eq!(shore_factor(5, 5), 1.0); // at the buffer: no penalty
-        assert_eq!(shore_factor(255, 5), 1.0); // far offshore: no penalty
-        assert!((shore_factor(0, 5) - 16.0).abs() < 1e-6); // 1 + 15*1
-        assert!((shore_factor(2, 5) - (1.0 + 15.0 * 0.6)).abs() < 1e-4);
+        assert_eq!(shore_penalty(5, 5), 0.0); // at the buffer: no penalty
+        assert_eq!(shore_penalty(255, 5), 0.0); // far offshore: no penalty
+        assert!((shore_penalty(0, 5) - 15.0).abs() < 1e-6);
+        assert!((shore_penalty(2, 5) - 15.0 * 0.6).abs() < 1e-4);
     }
 
     /// Two corridors S->A->G (~120 nm, A hugs the shore) and S->B->G (~166 nm,
@@ -1254,14 +1359,14 @@ mod tests {
         // Without penalty: short near-shore corridor via A.
         let (path, cost) = astar(&g, s, goal, &mut buffers, None, DEFAULT, None).unwrap();
         assert_eq!(path, vec![s, a, goal]);
-        assert!((cost - path_len(&g, &path)).abs() < 1e-3);
+        assert!((cost - path_cost(&g, &path)).abs() < 1e-3);
 
         // With a 0.1 nm buffer: edge S->A costs 16x -> offshore wins.
         buffers.reset();
         let shore = shore_buffer_q(0.1);
         let (path, cost) = astar(&g, s, goal, &mut buffers, shore, DEFAULT, None).unwrap();
         assert_eq!(path, vec![s, b_node, goal]);
-        assert!(cost > path_len(&g, &path) - 1e-3);
+        assert!(cost > path_cost(&g, &path) - 1e-3);
     }
 
     #[test]
@@ -1279,8 +1384,8 @@ mod tests {
         let shore = shore_buffer_q(0.1);
         let (path, cost) = astar(&g, s, goal, &mut buffers, shore, DEFAULT, None).unwrap();
         assert_eq!(path, vec![s, a, goal]);
-        assert!((cost - path_len(&g, &path)).abs() < 1e-3);
-        assert!(path_len(&g, &[s, b_node, goal]) > cost);
+        assert!((cost - path_cost(&g, &path)).abs() < 1e-3);
+        assert!(path_cost(&g, &[s, b_node, goal]) > cost);
     }
 
     #[test]

@@ -1,5 +1,11 @@
 # Graph format v5 — coarse graph and corridor search
 
+> Changed after 0.12.0, file format the same: the coarse search in section 4, step 4, runs
+> once per entry of `COARSE_SPANS`, measuring lengths straight over that many hops, and the
+> corridor holds every path it finds. The fine search measures lengths straight over up to
+> `SPAN_HOPS` hops (`routing.rs`). The accuracy
+> figures (±0.2 %) and the timings in section 7 are for the first version.
+
 - **Date:** 2026-09-30
 - **Status:** implemented; planet v5 built 2026-09-30 (38,886,917 nodes, 1,425 MB)
 - **Driver:** long routes take seconds. Rotterdam to Singapore settles 8.9M of the
