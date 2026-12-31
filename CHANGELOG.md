@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Every leaf cell gets its own land test. Before, all children of a cell that is clear of land were kept without a test, although children stick out of their parent a little, so some leaf cells at the shore touched land. In passage zones such a cell is now split into finer cells. The change takes effect with the next graph build (#107, thanks to @Cornul11 for finding this).
+
 - `/route` returns 400 when the lat or lon of `from` or `to` is not a finite number, or the lat is outside -90 to 90. Before, these points went on to the router: on the planet graph `from=NaN,28` returned 200 with `"distance_nm": null`, and `from=95,4.05` returned a route through 84.7°N, inside the closed ice cap. The mobile binding already rejected them.
 - A lon outside -180 to 180 is now wrapped into that range, in `/route` and in the mobile `Graph.route`. On the planet graph `to=36.5,190` returned the same route before, but it ended at lon 190; it now ends at lon -170. The mobile binding rejected such a lon before.
 
