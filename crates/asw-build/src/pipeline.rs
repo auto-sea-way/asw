@@ -88,9 +88,8 @@ pub fn run(shp_path: &Path, bbox: Option<Bbox>, output_path: &Path) -> Result<()
     for (&cell, &shore) in cells.iter().zip(&shore_dist) {
         builder.add_node(u64::from(cell), shore);
     }
-    for (src, dst) in edges {
-        builder.add_edge(src, dst);
-    }
+    builder.edges = edges;
+    drop((cells, shore_dist));
 
     // Store coastline
     builder.coastline_runs = coastline_runs;
@@ -98,7 +97,9 @@ pub fn run(shp_path: &Path, bbox: Option<Bbox>, output_path: &Path) -> Result<()
     // Step 8: Prune to the largest connected component, then write the v5 image
     let builder = builder.prune_to_main_component();
     info!("Saving graph to {:?}...", output_path);
-    std::fs::write(output_path, builder.build_bytes()).context("Failed to write graph")?;
+    builder
+        .write_to(|| std::fs::File::create(output_path))
+        .context("Failed to write graph")?;
     // populate = true also runs the CSR table scans: the build's self-check
     // must catch a builder regression here, not on a phone.
     let graph = asw_core::graph::RoutingGraph::open(output_path, true)

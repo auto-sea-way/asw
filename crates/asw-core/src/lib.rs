@@ -4,6 +4,7 @@ pub mod coarse;
 pub mod coast;
 pub mod graph;
 pub mod h3;
+mod parallel;
 pub mod passages;
 pub mod routing;
 pub mod snap;
