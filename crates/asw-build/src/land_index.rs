@@ -1,8 +1,10 @@
 //! Land polygon R-tree used only at build time.
 
+use asw_core::h3::cell_polygon;
 use geo::algorithm::bool_ops::{BooleanOps, FillRule};
 use geo::algorithm::orient::{Direction, Orient};
 use geo::{BoundingRect, Coord, LineString, MultiPolygon, Polygon};
+use h3o::CellIndex;
 use rayon::prelude::*;
 use rstar::{Envelope, RTree, RTreeObject, AABB};
 use tracing::info;
@@ -61,6 +63,16 @@ impl LandIndex {
     pub fn new(polygons: Vec<LandPolygon>) -> Self {
         let tree = RTree::bulk_load(polygons);
         Self { tree }
+    }
+
+    /// Does any land polygon intersect the cell?
+    pub fn touches_cell(&self, cell: CellIndex) -> bool {
+        self.intersects_polygon(&cell_polygon(cell))
+    }
+
+    /// Is the cell entirely inside one land polygon?
+    pub fn holds_cell(&self, cell: CellIndex) -> bool {
+        self.contains_polygon(&cell_polygon(cell))
     }
 
     /// Check if any land polygon intersects the given polygon.

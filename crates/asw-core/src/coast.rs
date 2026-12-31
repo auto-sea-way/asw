@@ -59,12 +59,17 @@ impl CoastlineSections {
     /// equal collinear steps, so no edge is lost and every point round-trips
     /// exactly to the microdegree.
     pub fn from_runs(runs: &[Vec<(f64, f64)>]) -> Self {
+        Self::from_borrowed_runs(&runs.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    }
+
+    /// Same as `from_runs`, for runs that are parts of longer ones.
+    pub fn from_borrowed_runs(runs: &[&[(f64, f64)]]) -> Self {
         let mut out = Self {
             runs: vec![0],
             ..Self::default()
         };
         let mut cell_run: Vec<(u32, u32)> = Vec::new();
-        for run in runs.iter().filter(|r| r.len() >= 2) {
+        for &run in runs.iter().filter(|r| r.len() >= 2) {
             let id = (out.runs.len() - 1) as u32;
             let (mut min_lon, mut min_lat) = (f64::MAX, f64::MAX);
             let (mut max_lon, mut max_lat) = (f64::MIN, f64::MIN);
