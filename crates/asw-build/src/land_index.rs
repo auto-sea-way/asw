@@ -3,13 +3,13 @@
 use asw_core::h3::cell_polygon;
 use geo::algorithm::bool_ops::{BooleanOps, FillRule};
 use geo::algorithm::orient::{Direction, Orient};
-use geo::{BoundingRect, Coord, LineString, MultiPolygon, Polygon};
+use geo::{BoundingRect, Coord, Line, LineString, MultiPolygon, Polygon};
 use h3o::CellIndex;
 use rayon::prelude::*;
 use rstar::{Envelope, RTree, RTreeObject, AABB};
 use tracing::info;
 
-use crate::land_edges::LandEdges;
+use crate::land_edges::{LandEdges, Span};
 
 /// Rect→AABB-corners adapter over geo's `BoundingRect`.
 fn corners<G: BoundingRect<f64, Output = Option<geo::Rect<f64>>>>(g: &G) -> ([f64; 2], [f64; 2]) {
@@ -38,6 +38,16 @@ impl LandPolygon {
         }
     }
 
+    /// The outline edges whose box overlaps `span`.
+    pub fn edges_in(&self, span: Span) -> impl Iterator<Item = Line<f64>> + '_ {
+        self.edges.edges(&self.polygon, span)
+    }
+
+    /// Is a point that lies on no edge inside the polygon?
+    pub fn holds_point(&self, p: Coord<f64>) -> bool {
+        self.edges.holds_point(&self.polygon, p)
+    }
+
     fn intersects(&self, cell: &Polygon<f64>) -> bool {
         self.edges.intersects(&self.polygon, cell)
     }
@@ -63,6 +73,12 @@ impl LandIndex {
     pub fn new(polygons: Vec<LandPolygon>) -> Self {
         let tree = RTree::bulk_load(polygons);
         Self { tree }
+    }
+
+    /// The land polygons whose bounding box overlaps `span`.
+    pub fn polygons_in(&self, [w, s, e, n]: Span) -> impl Iterator<Item = &LandPolygon> {
+        self.tree
+            .locate_in_envelope_intersecting(AABB::from_corners([w, s], [e, n]))
     }
 
     /// Does any land polygon intersect the cell?
