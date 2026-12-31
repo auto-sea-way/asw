@@ -155,16 +155,17 @@ pub fn generate_cells(
             .flat_map(|&parent_cell| {
                 pb.inc(1);
                 let nearby = NearbyLand::around(land, parent_cell);
-                if !nearby.touches(parent_cell) {
-                    return parent_cell.children(next_resolution).collect();
-                }
                 // Outside the passage zones the leaf cells are final: only pure
-                // water stays.
+                // water stays. Each one is tested, also under an all-water
+                // parent, because children stick out of their parent.
                 if next_res == H3_RES_LEAF && !in_zone(parent_cell) {
                     return parent_cell
                         .children(next_resolution)
                         .filter(|&child| !nearby.touches(child))
                         .collect();
+                }
+                if !nearby.touches(parent_cell) {
+                    return parent_cell.children(next_resolution).collect();
                 }
                 parent_cell
                     .children(next_resolution)
@@ -218,9 +219,7 @@ pub fn generate_cells(
             // in passage zones, narrow waterways are smaller than cells at this
             // resolution and only become visible at res-12 to res-14.
             let pb = make_progress(current.len(), &format!("zone filter res-{}", H3_RES_LEAF));
-            let leaf_res_minus_1 =
-                Resolution::try_from(H3_RES_LEAF - 1).expect("invalid resolution");
-            let (pure, straddle) = classify_by_parent(current, leaf_res_minus_1, land, &pb);
+            let (pure, straddle) = classify(&current, land, &pb);
             pb.finish_and_clear();
 
             // Add pure water cells at leaf resolution
@@ -394,28 +393,6 @@ fn classify(
         .map(|&cell| {
             pb.inc(1);
             (cell, !land.touches_cell(cell))
-        })
-        .partition_map(|(cell, pure)| split(cell, pure))
-}
-
-/// Same as `classify`, grouped by `parent_res` ancestor so an all-water parent
-/// settles its children with one test. Children are still tested individually
-/// when the parent touches land (H3 children can protrude beyond the parent).
-/// The cascade puts the children of one parent next to each other.
-fn classify_by_parent(
-    cells: Vec<CellIndex>,
-    parent_res: Resolution,
-    land: &LandIndex,
-    pb: &ProgressBar,
-) -> (Vec<CellIndex>, Vec<CellIndex>) {
-    cells
-        .par_chunk_by(|a, b| a.parent(parent_res) == b.parent(parent_res))
-        .flat_map_iter(|kids| {
-            pb.inc(kids.len() as u64);
-            let parent = kids[0].parent(parent_res).expect("parent");
-            let nearby = NearbyLand::around(land, parent);
-            let water = !nearby.touches(parent);
-            kids.iter().map(move |&c| (c, water || !nearby.touches(c)))
         })
         .partition_map(|(cell, pure)| split(cell, pure))
 }
@@ -611,6 +588,58 @@ mod tests {
                 cells.contains(&ancestor)
             });
             assert!(kept, "{c} is missing");
+        }
+    }
+
+    /// A straight coast along the meridian, land to the west, and the cells of
+    /// a small box across it.
+    fn cells_at_a_straight_coast(passages: &[Passage]) -> (LandIndex, Vec<CellIndex>) {
+        use crate::land_index::LandPolygon;
+        let polygon = Polygon::new(
+            LineString::from(vec![
+                (-9.0, -9.0),
+                (0.0, -9.0),
+                (0.0, 9.0),
+                (-9.0, 9.0),
+                (-9.0, -9.0),
+            ]),
+            vec![],
+        );
+        let runs = crate::coastline::extract_coastline(std::slice::from_ref(&polygon));
+        let coast = asw_core::coast::CoastlineSections::from_runs(&runs);
+        let land = LandIndex::new(vec![LandPolygon::new(polygon)]);
+        let cells = generate_cells(&land, &coast.index(), Some(BOX_AT_COAST), passages).unwrap();
+        (land, cells)
+    }
+
+    const BOX_AT_COAST: Bbox = Bbox::new(-0.03, 0.0, 0.03, 0.06);
+
+    /// Children stick out of their parent, so a leaf cell can touch land while
+    /// its parent is clear of it (issue #107).
+    #[test]
+    fn no_leaf_cell_touches_land_under_an_all_water_parent() {
+        let (land, cells) = cells_at_a_straight_coast(&[]);
+        let leaves = cells.iter().filter(|c| c.resolution() == Resolution::Ten);
+        assert!(leaves.clone().count() > 100);
+        for &c in leaves {
+            assert!(!land.touches_cell(c), "{c} touches land");
+        }
+    }
+
+    /// The same in a passage zone, where the leaf cells are finer.
+    #[test]
+    fn no_zone_cell_touches_land_under_an_all_water_parent() {
+        let passage = Passage {
+            name: "Test passage",
+            corridor: BOX_AT_COAST,
+            leaf_resolution: 12,
+            geofabrik_url: None,
+            cut: None,
+        };
+        let (land, cells) = cells_at_a_straight_coast(&[passage]);
+        assert!(cells.iter().any(|c| c.resolution() == Resolution::Twelve));
+        for &c in cells.iter().filter(|c| c.resolution() >= Resolution::Ten) {
+            assert!(!land.touches_cell(c), "{c} touches land");
         }
     }
 
