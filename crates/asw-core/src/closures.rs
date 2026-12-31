@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 /// North of this latitude the sea is permanent pack ice: never routable.
 /// The graph is built from land polygons only, so without this the Arctic
 /// Ocean is open water and Asia-Europe routes go over the pole.
-// ponytail: a fixed latitude and two boxes stand in for real ice data. Swap
+// A fixed latitude and two boxes stand in for real ice data. Swap
 // in a sea-ice mask (e.g. NSIDC median September extent) if routes near the
 // ice edge ever matter.
 pub const ICE_CAP_LAT: f64 = 80.0;

@@ -19,7 +19,7 @@ pub const CORRIDOR_RINGS: usize = 1;
 /// Shorter great-circle distances skip the corridor: the full search takes a
 /// few ms there, less than the coarse search costs (planet bench: no gain at
 /// 534 nm, 1.5x at 1,265 nm).
-// ponytail: fixed threshold; a short great circle can still hide a long
+// Fixed threshold; a short great circle can still hide a long
 // detour (both sides of an isthmus), which then runs the full search as v4 did.
 pub const CORRIDOR_MIN_NM: f64 = 500.0;
 
