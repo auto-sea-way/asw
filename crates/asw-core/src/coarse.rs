@@ -1,8 +1,8 @@
 //! Coarse graph and corridor search (graph format v5).
 //!
 //! A coarse node is one connected piece of water inside one res-3 H3 region.
-//! A long route first runs A* over these ~41k coarse nodes, then the fine A*
-//! is limited to the regions along that coarse path. See the v5 design spec.
+//! A long route first finds coarse paths over these ~41k coarse nodes, then the
+//! fine A* is limited to the regions along them. See the v5 design spec.
 
 use crate::graph::{Adjacency, RoutingGraph};
 use crate::h3::haversine_nm;
@@ -13,9 +13,16 @@ use std::collections::{BinaryHeap, HashSet};
 /// Resolution of the coarse regions.
 pub const REGION_RES: u64 = 3;
 
-/// Rings of coarse neighbours added around the coarse path. One ring kept
-/// the final distance within ±0.2 % of the full search on the planet.
+/// Rings of coarse neighbours added around the coarse paths.
 pub const CORRIDOR_RINGS: usize = 1;
+
+/// The corridor holds one coarse path per entry, measured straight over this
+/// many hops. A line between centres of coarse nodes is only a rough length,
+/// and the two paths are often the two ways worth comparing: over single hops
+/// New York to Rotterdam goes round Scotland, over two hops through the
+/// Channel. The fine A* picks the way with the lower cost, which is nearly
+/// always the shorter one.
+const COARSE_SPANS: [u8; 2] = [1, 2];
 
 /// Shorter great-circle distances skip the corridor: the full search takes a
 /// few ms there, less than the coarse search costs (planet bench: no gain at
@@ -190,12 +197,11 @@ pub fn coarse_node_of(graph: &RoutingGraph, node: u32) -> Option<u32> {
 /// None when a corridor does not apply: both ends in one coarse node (a
 /// short route) or no coarse path. The caller then searches the whole graph.
 ///
-/// The coarse path stays out of the areas `closures` closes. A coarse node
+/// The coarse paths stay out of the areas `closures` closes. A coarse node
 /// is a whole piece of water in a res-3 region, far too big to cut a canal
 /// in the middle, so the region around a closed canal is closed here and
-/// the path goes around. The
-/// ring added around the path can still include such a region, and the fine
-/// search may use its open water.
+/// the paths go around. The ring added around them can still include such a
+/// region, and the fine search may use its open water.
 pub fn corridor(
     graph: &RoutingGraph,
     start: u32,
@@ -207,11 +213,45 @@ pub fn corridor(
     if cs == ct {
         return None;
     }
+    let mut in_set = HashSet::new();
+    for span in COARSE_SPANS {
+        in_set.extend(coarse_path(graph, cs, ct, closures, span)?);
+    }
+    let mut frontier: Vec<u32> = in_set.iter().copied().collect();
+    for _ in 0..CORRIDOR_RINGS {
+        let mut next = Vec::new();
+        for &u in &frontier {
+            for &v in graph.coarse_neighbors(u) {
+                if in_set.insert(v) {
+                    next.push(v);
+                }
+            }
+        }
+        frontier = next;
+    }
+    let regions = graph.coarse_regions();
+    let mut out: Vec<u64> = in_set.iter().map(|&c| regions[c as usize]).collect();
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
+/// A* over the coarse nodes from `cs` to `ct`, with lengths measured straight
+/// over up to `span` hops, as in `routing::astar`. None when `closures` leaves
+/// no way through.
+fn coarse_path(
+    graph: &RoutingGraph,
+    cs: u32,
+    ct: u32,
+    closures: &crate::closures::Closures,
+    span: u8,
+) -> Option<Vec<u32>> {
     let nc = graph.num_coarse() as usize;
     let regions = graph.coarse_regions();
     let (tlat, tlon) = graph.coarse_pos(ct);
     let mut g = vec![f64::INFINITY; nc];
     let mut prev = vec![u32::MAX; nc];
+    let mut hops = vec![0u8; nc];
     let mut closed = vec![false; nc];
     let mut open = BinaryHeap::new();
     g[cs as usize] = 0.0;
@@ -223,7 +263,9 @@ pub fn corridor(
         if std::mem::replace(&mut closed[u as usize], true) {
             continue;
         }
-        let (ulat, ulon) = graph.coarse_pos(u);
+        let u_hops = hops[u as usize] % span;
+        let a = (0..u_hops).fold(u, |c, _| prev[c as usize]);
+        let (alat, alon) = graph.coarse_pos(a);
         for &v in graph.coarse_neighbors(u) {
             if closed[v as usize] {
                 continue;
@@ -232,10 +274,11 @@ pub fn corridor(
             if v != ct && closures.coarse_node_closed(vlat, vlon, regions[v as usize]) {
                 continue;
             }
-            let ng = g[u as usize] + haversine_nm(ulat, ulon, vlat, vlon);
+            let ng = g[a as usize] + haversine_nm(alat, alon, vlat, vlon);
             if ng < g[v as usize] {
                 g[v as usize] = ng;
                 prev[v as usize] = u;
+                hops[v as usize] = u_hops + 1;
                 // f >= 0, so the f64 bit pattern orders like the value.
                 let f = ng + haversine_nm(vlat, vlon, tlat, tlon);
                 open.push(Reverse((f.to_bits(), v)));
@@ -245,30 +288,13 @@ pub fn corridor(
     if prev[ct as usize] == u32::MAX {
         return None;
     }
-    let mut members = vec![ct];
+    let mut path = vec![ct];
     let mut c = ct;
     while c != cs {
         c = prev[c as usize];
-        members.push(c);
+        path.push(c);
     }
-    let mut frontier = members.clone();
-    let mut in_set: HashSet<u32> = members.iter().copied().collect();
-    for _ in 0..CORRIDOR_RINGS {
-        let mut next = Vec::new();
-        for &u in &frontier {
-            for &v in graph.coarse_neighbors(u) {
-                if in_set.insert(v) {
-                    next.push(v);
-                }
-            }
-        }
-        members.extend_from_slice(&next);
-        frontier = next;
-    }
-    let mut out: Vec<u64> = members.iter().map(|&c| regions[c as usize]).collect();
-    out.sort_unstable();
-    out.dedup();
-    Some(out)
+    Some(path)
 }
 
 #[cfg(test)]
@@ -423,6 +449,65 @@ mod tests {
             let want: Vec<u32> = want.into_iter().collect();
             assert_eq!(g.coarse_neighbors(piece as u32), want, "piece {piece}");
         }
+    }
+
+    #[test]
+    fn corridor_holds_the_way_of_each_span() {
+        // Two ways of 8 hops along the equator, every node in its own region:
+        // a zigzag, shorter over two hops, and two straight legs over a
+        // corner, shorter hop by hop.
+        let zigzag = (0..=8).map(|i| match i {
+            0 | 8 => (0.0, 3.0 * i as f64),
+            _ => (if i % 2 == 0 { -0.9 } else { 0.9 }, 3.0 * i as f64),
+        });
+        let corner = (1..8).map(|i| (2.0 + 0.5 * (4 - i32::abs(i - 4)) as f64, 3.0 * i as f64));
+        let cells: Vec<u64> = zigzag
+            .chain(corner)
+            .map(|(lat, lon)| cell(lat, lon, Resolution::Seven))
+            .collect();
+        let zigzag: Vec<usize> = (0..=8).collect();
+        let corner: Vec<usize> = [0].into_iter().chain(9..16).chain([8]).collect();
+        let edges: Vec<(usize, usize)> = zigzag
+            .windows(2)
+            .chain(corner.windows(2))
+            .map(|w| (w[0], w[1]))
+            .collect();
+        let (g, ids) = build(&cells, &edges);
+        assert_eq!(g.num_coarse(), 16);
+        let node = |i: usize| coarse_node_of(&g, ids[i]).unwrap();
+        let path = |span| {
+            let mut p = coarse_path(&g, node(0), node(8), &Closures::DEFAULT, span).unwrap();
+            p.reverse();
+            p
+        };
+        assert_eq!(path(1), corner.iter().map(|&i| node(i)).collect::<Vec<_>>());
+        assert_eq!(path(2), zigzag.iter().map(|&i| node(i)).collect::<Vec<_>>());
+        let corr = corridor(&g, ids[0], ids[8], &Closures::DEFAULT).unwrap();
+        assert_eq!(corr.len(), 16);
+    }
+
+    #[test]
+    fn coarse_path_starts_a_new_line_after_each_span() {
+        // Two ways of 3 hops to node 3. With lines from node 0 to 2 and 2 to
+        // 3, the way over the early corner is the short one; with lines from
+        // node 0 to 1 and 1 to 3 it would be the way over the late corner. The
+        // goal is back near the start, so the search tries both ways first.
+        let at = [
+            (0.0, 0.0),
+            (2.0, 3.0),
+            (0.0, 6.0),
+            (0.0, 9.0),
+            (0.0, 3.0),
+            (-2.0, 6.0),
+            (6.0, 0.0),
+        ];
+        let cells = at.map(|(lat, lon)| cell(lat, lon, Resolution::Seven));
+        let edges = [(0, 1), (1, 2), (2, 3), (0, 4), (4, 5), (5, 3), (3, 6)];
+        let (g, ids) = build(&cells, &edges);
+        assert_eq!(g.num_coarse(), 7);
+        let node = |i: usize| coarse_node_of(&g, ids[i]).unwrap();
+        let path = coarse_path(&g, node(0), node(6), &Closures::DEFAULT, 2).unwrap();
+        assert_eq!(path, [6, 3, 2, 1, 0].map(node));
     }
 
     #[test]
